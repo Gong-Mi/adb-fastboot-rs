@@ -4,9 +4,10 @@ use std::time::Duration;
 use crate::response::{FastbootResponse, FastbootResponseError};
 use thiserror::Error;
 
-/// Timeout for the FB01 handshake read — brief so vendor devices
-/// that don't support the handshake fall back to raw mode quickly.
-const FB_HANDSHAKE_TIMEOUT: Duration = Duration::from_millis(500);
+/// Timeout for the FB01 handshake read.
+/// AOSP `TcpTransport::kHandshakeTimeoutMs`: the peer must answer the
+/// initialization message within 2000ms.
+const FB_HANDSHAKE_TIMEOUT: Duration = Duration::from_millis(2000);
 
 /// Maximum allowed payload size for LengthPrefixed mode (1GB) to prevent OOM vulnerabilities
 pub const MAX_LENGTH_PREFIXED_PAYLOAD: usize = 1024 * 1024 * 1024;
@@ -305,98 +306,88 @@ impl FastbootTcpTransport {
         }
     }
 
-    /// Perform the FB01 handshake to detect the protocol mode.
+    /// AOSP `TcpTransport::InitializeProtocol`: send "FB01" and receive the
+    /// 4-byte initialization message within the handshake budget.
     ///
-    /// Sends "FB01" (4 bytes), then attempts to read a 4-byte response
-    /// with a short timeout (500ms).
-    ///
-    /// If the response starts with "FB" → LengthPrefixed mode.
-    /// If the response is a raw fastboot prefix (OKAY/FAIL/INFO/DATA/TEXT)
-    /// → Raw mode. Any additional bytes already buffered by the TCP stack
-    /// are drained and returned as leftover so the caller can serve them
-    /// on the first `read()` call. This handles the case where a device
-    /// that doesn't understand FB01 replies with a complete raw fastboot
-    /// response (e.g. "OKAYdevice_found") in a single TCP segment.
-    ///
-    /// Returns the detected mode and any leftover bytes to buffer.
-    fn perform_handshake(stream: &mut TcpStream) -> (FbMode, Vec<u8>) {
+    /// A non-FB preamble or an unknown protocol version is a hard error —
+    /// there is no raw fallback on the negotiated path (a raw-only vendor
+    /// device must be reached through `raw_connect`/`raw_connect_timeout`,
+    /// which skip the handshake).
+    fn perform_handshake(stream: &mut TcpStream) -> Result<(), FastbootTransportError> {
         let _ = stream.set_nodelay(true);
-
-        // Send "FB01" handshake (4 bytes)
-        if stream.write_all(b"FB01").is_err() {
-            return (FbMode::Raw, vec![]);
+        if let Err(e) = stream.write_all(b"FB01") {
+            return Err(FastbootTransportError::Protocol(format!(
+                "Failed to send initialization message ({e})"
+            )));
         }
 
-        // Save original read timeout, set a short one for the handshake
-        let orig_timeout = stream.read_timeout().ok().flatten();
+        let original_timeout = stream.read_timeout().ok().flatten();
         let _ = stream.set_read_timeout(Some(FB_HANDSHAKE_TIMEOUT));
-
-        let (mode, leftover) = (|| {
-            let mut handshake_buf = [0u8; 4];
-            let mut bytes_read = 0;
-
-            while bytes_read < 4 {
-                match stream.read(&mut handshake_buf[bytes_read..]) {
-                    Ok(0) => break,
-                    Ok(n) => bytes_read += n,
-                    Err(ref e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
-                    Err(_) => break,
+        let mut handshake_buf = [0u8; 4];
+        let mut bytes_read = 0usize;
+        let mut receive_error: Option<std::io::ErrorKind> = None;
+        while bytes_read < 4 {
+            match stream.read(&mut handshake_buf[bytes_read..]) {
+                Ok(0) => break, // connection closed mid-handshake
+                Ok(n) => bytes_read += n,
+                Err(ref e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(ref e) => {
+                    receive_error = Some(e.kind());
+                    break;
                 }
             }
+        }
+        let _ = stream.set_read_timeout(original_timeout);
 
-            if bytes_read >= 2 && &handshake_buf[..2] == b"FB" {
-                (FbMode::LengthPrefixed, vec![])
-            } else if bytes_read >= 4 && is_fb_prefix(&handshake_buf) {
-                // Raw fastboot response — drain any additional bytes already buffered in TCP socket
-                let _ = stream.set_read_timeout(Some(Duration::from_millis(10)));
-                let mut extra = Vec::new();
-                let mut tmp = [0u8; 4096];
-                loop {
-                    match stream.read(&mut tmp) {
-                        Ok(0) => break,
-                        Ok(n) => extra.extend_from_slice(&tmp[..n]),
-                        Err(_) => break,
-                    }
-                }
-
-                let mut buf = handshake_buf.to_vec();
-                buf.extend_from_slice(&extra);
-                (FbMode::Raw, buf)
-            } else if bytes_read > 0 {
-                (FbMode::Raw, handshake_buf[..bytes_read].to_vec())
-            } else {
-                (FbMode::Raw, vec![])
-            }
-        })();
-
-        let _ = stream.set_read_timeout(orig_timeout);
-        (mode, leftover)
+        if bytes_read < 4 {
+            let reason = receive_error
+                .map(|kind| kind.to_string())
+                .unwrap_or_else(|| "connection closed".to_string());
+            return Err(FastbootTransportError::Protocol(format!(
+                "No initialization message received ({reason}). Target may not support TCP fastboot"
+            )));
+        }
+        if &handshake_buf[..2] != b"FB" {
+            return Err(FastbootTransportError::Protocol(
+                "Unrecognized initialization message. Target may not support TCP fastboot"
+                    .to_string(),
+            ));
+        }
+        let digits = String::from_utf8_lossy(&handshake_buf[2..4]).into_owned();
+        let version: Option<u32> = digits.parse().ok();
+        if !matches!(version, Some(v) if v >= 1) {
+            return Err(FastbootTransportError::Protocol(format!(
+                "Unknown TCP protocol version {digits} (host version 01)"
+            )));
+        }
+        Ok(())
     }
 
-    /// Create a new transport, optionally performing the FB01 handshake.
-    fn new_internal(stream: TcpStream, with_handshake: bool) -> Self {
+    /// Create a new transport; the negotiated path performs the AOSP
+    /// handshake and is always length-prefixed afterwards.
+    fn new_internal(stream: TcpStream, with_handshake: bool) -> Result<Self, FastbootTransportError> {
+        let mut stream = stream;
         if with_handshake {
-            let mut stream = stream;
-            let (mode, leftover) = Self::perform_handshake(&mut stream);
-            Self {
+            Self::perform_handshake(&mut stream)?;
+            Ok(Self {
                 stream,
-                mode,
-                read_buf: leftover,
+                mode: FbMode::LengthPrefixed,
+                read_buf: vec![],
                 read_pos: 0,
-            }
+            })
         } else {
             let _ = stream.set_nodelay(true);
-            Self {
+            Ok(Self {
                 stream,
                 mode: FbMode::Raw,
                 read_buf: vec![],
                 read_pos: 0,
-            }
+            })
         }
     }
 
-    /// Connect to a fastboot TCP endpoint, auto-detecting the protocol mode
-    /// via the FB01 handshake.
+    /// Connect to a fastboot TCP endpoint, negotiating length-prefixed
+    /// framing via the AOSP FB01 handshake.
     pub fn connect<A: ToSocketAddrs + std::fmt::Display>(
         addr: A,
     ) -> Result<Self, FastbootTransportError> {
@@ -405,11 +396,11 @@ impl FastbootTcpTransport {
             addr: addr_str,
             source: e,
         })?;
-        Ok(Self::new_internal(stream, true))
+        Self::new_internal(stream, true)
     }
 
     /// Connect to a fastboot TCP endpoint with a connection timeout,
-    /// auto-detecting the protocol mode via the FB01 handshake.
+    /// negotiating length-prefixed framing via the AOSP FB01 handshake.
     pub fn connect_timeout<A: ToSocketAddrs + std::fmt::Display>(
         addr: A,
         timeout: Duration,
@@ -427,7 +418,7 @@ impl FastbootTcpTransport {
         for socket_addr in addrs {
             match TcpStream::connect_timeout(&socket_addr, timeout) {
                 Ok(stream) => {
-                    return Ok(Self::new_internal(stream, true));
+                    return Self::new_internal(stream, true);
                 }
                 Err(e) => last_err = Some(e),
             }
@@ -454,7 +445,7 @@ impl FastbootTcpTransport {
             addr: addr_str,
             source: e,
         })?;
-        Ok(Self::new_internal(stream, false))
+        Self::new_internal(stream, false)
     }
 
     /// Connect in raw mode with a connection timeout (no FB01 handshake).
@@ -475,7 +466,7 @@ impl FastbootTcpTransport {
         for socket_addr in addrs {
             match TcpStream::connect_timeout(&socket_addr, timeout) {
                 Ok(stream) => {
-                    return Ok(Self::new_internal(stream, false));
+                    return Self::new_internal(stream, false);
                 }
                 Err(e) => last_err = Some(e),
             }
@@ -784,71 +775,84 @@ mod tests {
         handle.join().unwrap();
     }
 
-    /// Test that FB01 handshake auto-detects raw mode when the server
-    /// responds with a fastboot prefix (OKAY) immediately.
+    /// AOSP `InitializeProtocol` rejects a raw fastboot preamble instead of
+    /// silently downgrading: raw-only devices are reached via `raw_connect`,
+    /// which skips the handshake.
     #[test]
-    fn test_fb01_handshake_detects_raw_via_response() {
+    fn test_fb01_handshake_rejects_raw_response() {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let local_addr = listener.local_addr().unwrap();
 
         let handle = thread::spawn(move || {
             let (mut socket, _) = listener.accept().unwrap();
-            // Read the FB01 handshake
             let mut handshake_buf = [0u8; 4];
             socket.read_exact(&mut handshake_buf).unwrap();
             assert_eq!(&handshake_buf[..], b"FB01");
-            // Respond immediately with a raw fastboot OKAY — this simulates
-            // a device that doesn't understand FB01 but sends data anyway.
+            // A device that doesn't understand FB01 but answers anyway.
             socket.write_all(b"OKAYdevice_found").unwrap();
-
-            // The client now thinks it's in raw mode and already buffered "OKAY"
-            // The next write from client should be raw "getvar:version"
-            let mut buf = [0u8; 100];
-            let n = socket.read(&mut buf).unwrap();
-            assert_eq!(&buf[..n], b"getvar:version");
-            // No need to respond again — the OKAY was already sent
+            // The client must fail the handshake and never send a command.
+            // A reset also counts as "gave up": the strict client closes with
+            // the unread raw preamble still queued, which surfaces as RST.
+            socket.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+            let mut byte = [0u8; 1];
+            match socket.read(&mut byte) {
+                Ok(0) => {}
+                Ok(_) => panic!("client sent a command despite handshake rejection"),
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock
+                    || e.kind() == std::io::ErrorKind::TimedOut
+                    || e.kind() == std::io::ErrorKind::ConnectionReset
+                    || e.kind() == std::io::ErrorKind::ConnectionAborted => {}
+                Err(e) => panic!("unexpected read error: {e}"),
+            }
         });
 
-        let mut transport =
-            FastbootTcpTransport::connect(local_addr.to_string()).unwrap();
-        assert_eq!(transport.mode(), "raw");
-        // The OKAY was already buffered during handshake; recv_response
-        // should read from the buffer.
-        transport.send_cmd("getvar:version").unwrap();
-        let resp = transport.recv_response().unwrap();
-        assert_eq!(resp, FastbootResponse::Okay("device_found".to_string()));
+        let error = FastbootTcpTransport::connect(local_addr.to_string())
+            .err()
+            .expect("a raw preamble must fail the handshake");
+        assert!(
+            error.to_string().contains("Unrecognized initialization message"),
+            "{error}"
+        );
 
         handle.join().unwrap();
     }
 
-    /// Test that FB01 handshake falls back to raw mode on timeout
-    /// (server doesn't respond to the handshake).
+    /// AOSP `InitializeProtocol` times out against a silent target instead
+    /// of silently downgrading to raw mode.
     #[test]
-    fn test_fb01_handshake_fallback_raw_on_timeout() {
+    fn test_fb01_handshake_times_out_for_silent_targets() {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let local_addr = listener.local_addr().unwrap();
 
         let handle = thread::spawn(move || {
             let (mut socket, _) = listener.accept().unwrap();
-            // Don't respond to the FB01 handshake — let it time out.
-            // Read the FB01 bytes first to consume them from the stream.
             let mut handshake_buf = [0u8; 4];
             socket.read_exact(&mut handshake_buf).unwrap();
             assert_eq!(&handshake_buf[..], b"FB01");
-            // After the client times out and falls back to raw mode,
-            // it will send the command directly.
-            let mut buf = [0u8; 100];
-            let n = socket.read(&mut buf).unwrap();
-            assert_eq!(&buf[..n], b"getvar:version");
-            socket.write_all(b"OKAY0.1").unwrap();
+            // Silence: no initialization message, ever.
+            socket.set_read_timeout(Some(Duration::from_secs(4))).unwrap();
+            let mut byte = [0u8; 1];
+            match socket.read(&mut byte) {
+                Ok(0) => {}
+                Ok(_) => panic!("client sent a command despite the silent target"),
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock
+                    || e.kind() == std::io::ErrorKind::TimedOut => {}
+                Err(e) => panic!("unexpected read error: {e}"),
+            }
         });
 
-        let mut transport =
-            FastbootTcpTransport::connect(local_addr.to_string()).unwrap();
-        assert_eq!(transport.mode(), "raw");
-        transport.send_cmd("getvar:version").unwrap();
-        let resp = transport.recv_response().unwrap();
-        assert_eq!(resp, FastbootResponse::Okay("0.1".to_string()));
+        let started = std::time::Instant::now();
+        let error = FastbootTcpTransport::connect(local_addr.to_string())
+            .err()
+            .expect("a silent target must fail the handshake");
+        assert!(
+            error.to_string().contains("No initialization message received"),
+            "{error}"
+        );
+        assert!(
+            started.elapsed() >= FB_HANDSHAKE_TIMEOUT,
+            "the handshake must use the full AOSP budget before failing"
+        );
 
         handle.join().unwrap();
     }

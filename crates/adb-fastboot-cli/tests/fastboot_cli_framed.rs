@@ -123,6 +123,161 @@ fn run_cli_with(
     output
 }
 
+/// `run_cli` variant where the peer script owns the whole exchange from the
+/// accepted `TcpStream`, including the FB01 handshake behavior.
+fn run_cli_stream(args: &[&str], script: impl FnOnce(TcpStream) + Send + 'static) -> Output {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = listener.local_addr().unwrap().to_string();
+    let peer = thread::spawn(move || {
+        let (stream, _) = listener.accept().unwrap();
+        script(stream)
+    });
+    let home = std::env::temp_dir().join(format!("fb-hs-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&home);
+    std::fs::create_dir_all(&home).unwrap();
+    let mut child = Command::new(env!("CARGO_BIN_EXE_fastboot-rs"))
+        .args(["-s", &format!("tcp:{address}")])
+        .args(args)
+        .env("HOME", &home)
+        .env_remove("ANDROID_SERIAL")
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        if child.try_wait().unwrap().is_some() {
+            break;
+        }
+        if Instant::now() >= deadline {
+            child.kill().unwrap();
+            let output = child.wait_with_output().unwrap();
+            let _ = peer.join();
+            panic!("CLI timed out: {output:?}");
+        }
+        thread::sleep(Duration::from_millis(5));
+    }
+    let output = child.wait_with_output().unwrap();
+    peer.join().unwrap();
+    output
+}
+
+fn expect_handshake(stream: &mut TcpStream) {
+    let mut handshake = [0u8; 4];
+    stream.read_exact(&mut handshake).unwrap();
+    assert_eq!(&handshake, b"FB01");
+}
+
+/// A strict client must fail the handshake WITHOUT sending any command bytes.
+/// A reset/abort also counts as "gave up": the client closed while the peer
+/// still had unread preamble bytes queued (the strict client never consumes
+/// a rejected raw preamble), which surfaces as ECONNRESET, not EOF.
+fn expect_no_more_bytes(stream: &mut TcpStream) {
+    stream.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+    let mut byte = [0u8; 1];
+    match stream.read(&mut byte) {
+        Ok(0) => {} // clean EOF after the client gave up
+        Ok(_) => panic!("client sent command bytes despite handshake failure"),
+        Err(e) if e.kind() == std::io::ErrorKind::WouldBlock
+            || e.kind() == std::io::ErrorKind::TimedOut
+            || e.kind() == std::io::ErrorKind::ConnectionReset
+            || e.kind() == std::io::ErrorKind::ConnectionAborted => {}
+        Err(e) => panic!("unexpected read error: {e}"),
+    }
+}
+
+#[test]
+fn tcp_handshake_accepts_a_slow_fb01_ack() {
+    // 1000ms is slower than the old 500ms budget and well inside AOSP's
+    // kHandshakeTimeoutMs (2000ms); the exchange must stay framed.
+    let output = run_cli_stream(&["getvar", "version"], |mut stream| {
+        expect_handshake(&mut stream);
+        thread::sleep(Duration::from_millis(1000));
+        stream.write_all(b"FB01").unwrap();
+        let command = b"getvar:version";
+        let mut len_buf = [0u8; 8];
+        stream.read_exact(&mut len_buf).unwrap();
+        assert_eq!(
+            u64::from_be_bytes(len_buf),
+            command.len() as u64,
+            "command must stay framed"
+        );
+        let mut received = vec![0u8; command.len()];
+        stream.read_exact(&mut received).unwrap();
+        assert_eq!(received, command);
+        let response = b"OKAY0.4";
+        stream.write_all(&(response.len() as u64).to_be_bytes()).unwrap();
+        stream.write_all(response).unwrap();
+    });
+    assert_eq!(output.status.code(), Some(0), "{output:?}");
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.contains("version: 0.4"), "{output:?}");
+}
+
+#[test]
+fn silent_target_is_a_handshake_error() {
+    let output = run_cli_stream(&["getvar", "version"], |mut stream| {
+        expect_handshake(&mut stream);
+        // No initialization message, ever.
+        expect_no_more_bytes(&mut stream);
+    });
+    assert_ne!(output.status.code(), Some(0), "{output:?}");
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains("Target may not support TCP fastboot"),
+        "stderr must carry the AOSP handshake diagnostic: {output:?}"
+    );
+}
+
+#[test]
+fn raw_fastboot_preamble_is_rejected_at_handshake() {
+    let output = run_cli_stream(&["getvar", "version"], |mut stream| {
+        expect_handshake(&mut stream);
+        // A raw-only device answers the handshake with a bare fastboot
+        // status; the strict client must not downgrade and send a command.
+        stream.write_all(b"FAILunknown command").unwrap();
+        expect_no_more_bytes(&mut stream);
+    });
+    assert_ne!(output.status.code(), Some(0), "{output:?}");
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains("Unrecognized initialization message"),
+        "stderr: {output:?}"
+    );
+}
+
+#[test]
+fn old_protocol_version_is_rejected_at_handshake() {
+    let output = run_cli_stream(&["getvar", "version"], |mut stream| {
+        expect_handshake(&mut stream);
+        stream.write_all(b"FB00").unwrap();
+        expect_no_more_bytes(&mut stream);
+    });
+    assert_ne!(output.status.code(), Some(0), "{output:?}");
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains("Unknown TCP protocol version"),
+        "stderr: {output:?}"
+    );
+}
+
+#[test]
+fn partial_handshake_preamble_is_rejected() {
+    let output = run_cli_stream(&["getvar", "version"], |mut stream| {
+        expect_handshake(&mut stream);
+        // Two bytes of "FB" and then silence: not an initialization message.
+        stream.write_all(b"FB").unwrap();
+        expect_no_more_bytes(&mut stream);
+    });
+    assert_ne!(output.status.code(), Some(0), "{output:?}");
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains("Target may not support TCP fastboot"),
+        "stderr: {output:?}"
+    );
+}
+
 #[test]
 fn getvar_all_preserves_info_tokens_and_rejects_real_fail() {
     let output = run_cli(&["getvar", "all"], |mut peer| {
