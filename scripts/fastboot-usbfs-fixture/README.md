@@ -32,12 +32,22 @@ virtualization here, not a sandbox for arbitrary or untrusted binaries.
 | `flash-short` | The host retries only the remaining bytes until 1024 bytes arrive, consumes download OKAY, then writes `fixture_usbfs_a` exactly once. Slot B stays unchanged. |
 | `flash-zero` | Zero progress on the remainder stops before flash; neither modeled slot changes. |
 | `flash-disconnect` | `ENODEV` on the remainder stops before flash; neither modeled slot changes. |
+| `flash-interrupted` / `flash-nomem` / `flash-out-timeout` | `EINTR`, `ENOMEM` or `ETIMEDOUT` after a short OUT stops without replaying the suffix or flashing. |
+| `flash-status-timeout` | All bytes arrived, but the terminal download status timed out. No flash follows. |
 | `flash-reject` | A terminal download FAIL is reported and prevents flash after all payload bytes. |
+| `flash-large` | A 257 KiB payload crosses the 256 KiB ioctl cap, then a short second completion transfers 137 bytes. The third request carries only the remaining 887 bytes. |
+| `claim-busy` / `claim-denied` / `claim-disconnected` | Preserve `EBUSY`/`EACCES`/`ENODEV` from disconnect-claim with no fallback claim, alternate setting or bulk. |
+| `claim-unsupported` / `claim-fallback-denied` | `ENOTTY` permits one direct claim; rejection of that claim stops before alternate setting or bulk. |
+| `alt-failure` | An alternate-setting error after a successful claim stops before bulk. |
+| `probe-disconnected` / `probe-unsupported` | Inject `ENODEV` during erase's optional partition-type query and require no subsequent ioctl. A real Fastboot `FAILunsupported` packet on the same query still permits the modeled erase. |
 | `select-missing` | `-s FIXTURE-MISSING` with one device present exits nonzero, names the serial, and touches nothing: no claim, no commands, sentinel partitions unchanged. |
 | `select-a` / `select-b` | With devices A and B present, `-s` claims and flashes only the named device; the other keeps its sentinel partitions and is never claimed. |
 | `select-ambiguous` | Two devices without `-s` exit nonzero before any claim. |
 | `select-duplicate-serial` | Two devices advertising the same serial exit nonzero before any claim. |
 | `select-network-conflict` | `--usb` with a `tcp:` serial exits nonzero before any transport opens. |
+| `candidate-stable` | Pause discovery of A and leave its node/serial/descriptors unchanged. Only A is claimed and written. |
+| `candidate-gone` / `candidate-replaced` | Remove A or replace its node at the same bus/address with byte-identical descriptors and serial. Neither A nor B may receive a claim. |
+| `candidate-serial-changed` / `candidate-descriptor-changed` | Keep the same inode but change the serial or valid endpoint descriptors. The host must refuse before claiming either device. |
 
 Selection is deliberately stricter than AOSP: `open_device()`/`usb_open()`
 accepts the first interface matching the `-s` predicate, while this port
@@ -46,8 +56,15 @@ selector to mean exactly one device. Silently picking a device could flash
 the wrong physical target. `UsbfsFastbootDevice::open_first` keeps the
 legacy first-pick for callers that knowingly want it.
 
-All cases traverse the real Rust descriptor parser, interface claim and
-alternate setting, transport and CLI. The C shim implements the kernel ABI for
+The candidate-change cases use a FIFO in the private sysfs tree. Once the CLI
+opens A's serial attribute during enumeration, the runner can change the
+fixture before giving that reader the original serial. Reopening the node is
+then checked against the discovery snapshot, before any claim. This tests
+identity drift without sleeps as a synchronization condition, not real USB
+hotplug or authentication of a serial number.
+
+The real Rust CLI traverses discovery, claim, alternate setting and bulk
+I/O as far as each case permits. The C shim implements the kernel ABI for
 `USBDEVFS_BULK`: the nonnegative ioctl return is the transferred byte count;
 `bulk.len` is the request. AOSP `system/core` at `android-17.0.0_r1`
 (`545d2487e38192a2ce25040897ced877cf6b4f53`), `fastboot/usb_linux.cpp`,
@@ -57,6 +74,7 @@ does not exercise the real kernel USB driver, Android USB permissions, physical
 enumeration or a vendor bootloader.
 
 Use `--case NAME` for a focused run. Use `--output NEW_DIR` to retain the input
-identities, per-case ioctl transcript, modeled slot readback hashes and raw
-stdout/stderr. Otherwise the temporary output is removed on exit. On mismatch
-the runner exits nonzero; there is no fallback to a real device or TCP transport.
+identities, candidate-change witness, per-case ioctl transcript, modeled slot
+readback hashes and raw stdout/stderr. Otherwise the temporary output is
+removed on exit. On mismatch the runner exits nonzero; there is no fallback to
+a real device or TCP transport.

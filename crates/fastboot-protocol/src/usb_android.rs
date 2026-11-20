@@ -15,8 +15,9 @@
 
 use std::fs::{self, File};
 use std::io::{self, ErrorKind, Read as _};
-use std::os::unix::io::AsRawFd;
-use std::os::unix::prelude::RawFd;
+use std::os::unix::fs::MetadataExt;
+use std::os::unix::io::{AsRawFd, RawFd};
+use std::path::Path;
 use std::time::Duration;
 
 use crate::usb::{
@@ -135,8 +136,29 @@ unsafe fn usbdevfs_ioctl_val(fd: RawFd, request: u32, val: u32) -> io::Result<i3
 // Raw sysfs device path helpers
 // ---------------------------------------------------------------------------
 
+const USBFS_DIR: &str = "/dev/bus/usb";
+const USB_SYSFS_DEVICES: &str = "/sys/bus/usb/devices";
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct NodeIdentity {
+    device: u64,
+    inode: u64,
+    rdev: u64,
+}
+
+impl NodeIdentity {
+    fn of(file: &File) -> io::Result<Self> {
+        let metadata = file.metadata()?;
+        Ok(Self {
+            device: metadata.dev(),
+            inode: metadata.ino(),
+            rdev: metadata.rdev(),
+        })
+    }
+}
+
 /// Read a sysfs attribute file into a trimmed String.
-fn read_sysfs_attr(dir: &std::path::Path, attr: &str) -> Option<String> {
+fn read_sysfs_attr(dir: &Path, attr: &str) -> Option<String> {
     let path = dir.join(attr);
     fs::read_to_string(&path).ok().map(|s| s.trim().to_string())
 }
@@ -283,12 +305,56 @@ fn build_descriptor(
 // UsbfsFastbootDevice — pure Rust usbfs Fastboot backend
 // ---------------------------------------------------------------------------
 
+/// The kernel associates the interface claim with the open file. Dropping it
+/// releases the claim and makes a failed transaction unusable for later I/O.
+enum UsbfsSession {
+    Open(File),
+    Retired(UsbTransportError),
+}
+
+impl UsbfsSession {
+    fn transfer(&mut self, bulk: &mut UsbdevfsBulkTransfer) -> Result<usize, UsbTransportError> {
+        let fd = match self {
+            Self::Open(file) => file.as_raw_fd(),
+            Self::Retired(error) => return Err(error.clone()),
+        };
+        let capacity = bulk.len as usize;
+        // USBDEVFS_BULK returns the actual count, not an updated bulk.len.
+        let result = unsafe { usbdevfs_ioctl(fd, USBDEVFS_BULK, bulk as *mut _) }
+            .map_err(map_io_error)
+            .and_then(|actual| {
+                let received = actual as usize;
+                if received > capacity {
+                    Err(UsbTransportError::InvalidTransfer { received, capacity })
+                } else {
+                    Ok(received)
+                }
+            });
+
+        // A failed completion doesn't tell the host how much the peer saw.
+        // Close instead of retrying on this claim, even if the CLI treated an
+        // optional query as best-effort. A Fastboot FAIL status, in contrast,
+        // is a successfully transferred packet and doesn't retire the fd.
+        match &result {
+            Err(error) => *self = Self::Retired(error.clone()),
+            Ok(0) => {
+                *self = Self::Retired(UsbTransportError::Backend {
+                    operation: "bulk transfer",
+                    message: "session closed after a zero-byte transfer".into(),
+                });
+            }
+            Ok(_) => {}
+        }
+        result
+    }
+}
+
 /// A USB Fastboot device opened directly via the Linux usbfs interface.
 ///
 /// No `rusb` or `libusb` is involved — device access goes through `open()` +
 /// `ioctl()` against `/dev/bus/usb/...`.
 pub struct UsbfsFastbootDevice {
-    fd: File,
+    session: UsbfsSession,
     descriptor: UsbDescriptor,
     serial: Option<String>,
     bus_number: u8,
@@ -368,17 +434,13 @@ impl UsbfsFastbootDevice {
         bus_number: u8,
         address: u8,
     ) -> Result<Self, UsbAndroidError> {
-        let dev_path = format!("/dev/bus/usb/{:03}/{:03}", bus_number, address);
-        let mut device = Self::open_device_node(&dev_path, bus_number, address)?;
-        device.serial = Self::read_serial_from_sysfs(bus_number, address);
-        Ok(device)
+        Self::open_device_node(bus_number, address, None)
     }
 
     /// Enumerate all Fastboot-capable devices visible on usbfs.
     pub fn enumerate() -> Result<Vec<FastbootDeviceCandidate>, UsbAndroidError> {
         let mut candidates = Vec::new();
-        let bus_dir = std::path::Path::new("/dev/bus/usb");
-        let bus_dir_entries = match fs::read_dir(bus_dir) {
+        let bus_dir_entries = match fs::read_dir(USBFS_DIR) {
             Ok(entries) => entries,
             Err(e) if e.kind() == ErrorKind::PermissionDenied => {
                 return Err(UsbAndroidError::PermissionDenied);
@@ -416,13 +478,12 @@ impl UsbfsFastbootDevice {
                     Err(_) => continue,
                 };
 
-                let dev_fd = match fs::OpenOptions::new()
-                    .read(true)
-                    .write(true)
-                    .open(&dev_path)
-                {
-                    Ok(f) => f,
-                    Err(_) => continue,
+                // Descriptor discovery never needs a writable handle.
+                let Ok(dev_fd) = File::open(&dev_path) else {
+                    continue;
+                };
+                let Ok(identity) = NodeIdentity::of(&dev_fd) else {
+                    continue;
                 };
 
                 // Read raw descriptors from the usbfs device node.
@@ -432,18 +493,15 @@ impl UsbfsFastbootDevice {
                     _ => continue,
                 };
 
-                // Try to parse a Fastboot interface from the raw descriptors.
-                match parse_fastboot_interface_descriptors(&raw_buf[..n]) {
-                    Ok(descriptor) => {
-                        let serial = Self::read_serial_from_sysfs(bus_number, address);
-                        candidates.push(FastbootDeviceCandidate {
-                            bus_number,
-                            address,
-                            serial,
-                            descriptor,
-                        });
-                    }
-                    Err(_) => continue,
+                if let Ok(descriptor) = parse_fastboot_interface_descriptors(&raw_buf[..n]) {
+                    let serial = Self::read_serial_from_sysfs(bus_number, address);
+                    candidates.push(FastbootDeviceCandidate {
+                        bus_number,
+                        address,
+                        serial,
+                        descriptor,
+                        identity,
+                    });
                 }
             }
         }
@@ -454,54 +512,70 @@ impl UsbfsFastbootDevice {
         Ok(candidates)
     }
 
-    /// Open a specific device node and claim the Fastboot interface.
+    /// Open one node, verify any discovery snapshot, then claim the interface.
     fn open_device_node(
-        path: &str,
         bus_number: u8,
         address: u8,
+        expected: Option<&FastbootDeviceCandidate>,
     ) -> Result<Self, UsbAndroidError> {
+        let changed = || UsbAndroidError::CandidateChanged {
+            bus_number,
+            address,
+        };
+        let path = format!("{USBFS_DIR}/{bus_number:03}/{address:03}");
         let dev_fd = fs::OpenOptions::new()
             .read(true)
             .write(true)
             .open(path)
-            .or_else(|_| {
-                // Fall back to read-only if O_RDWR fails (AOSP compatibility).
-                fs::OpenOptions::new()
-                    .read(true)
-                    .write(true)
-                    .open(path)
+            .map_err(|error| {
+                let missing = error.kind() == ErrorKind::NotFound
+                    || error.raw_os_error() == Some(libc::ENODEV);
+                if expected.is_some() && missing {
+                    changed()
+                } else {
+                    UsbAndroidError::Io(error)
+                }
             })?;
+        if let Some(candidate) = expected {
+            if NodeIdentity::of(&dev_fd)? != candidate.identity {
+                return Err(changed());
+            }
+        }
 
-        let fd = dev_fd.as_raw_fd();
-
-        // Read descriptors again to get endpoint info.
+        // Validate the writable fd before making any interface claim. Bus
+        // and address alone are not a stable identity across detach/replug.
         let mut raw_buf = [0u8; 4096];
         let n = (&dev_fd).read(&mut raw_buf)?;
-        let descriptor = parse_fastboot_interface_descriptors(&raw_buf[..n])
-            .map_err(|e| UsbAndroidError::Descriptor(e))?;
+        let descriptor = parse_fastboot_interface_descriptors(&raw_buf[..n])?;
+        descriptor.validate()?;
+        let serial = Self::read_serial_from_sysfs(bus_number, address);
+        if let Some(candidate) = expected {
+            if descriptor != candidate.descriptor || serial != candidate.serial {
+                return Err(changed());
+            }
+        }
 
-        // Validate the descriptor before claiming.
-        descriptor
-            .validate()
-            .map_err(|e| UsbAndroidError::Descriptor(e))?;
-
+        let fd = dev_fd.as_raw_fd();
         // Claim interface using disconnect-claim (unbinds kernel drivers first).
         let mut disc = UsbdevfsDisconnectClaim {
             interface: descriptor.interface_number as u32,
             flags: 0,
             driver: [0u8; 256],
         };
-        let disc_rc =
-            unsafe { usbdevfs_ioctl(fd, USBDEVFS_DISCONNECT_CLAIM, &mut disc as *mut _) };
-        if disc_rc.is_err() {
-            // Fallback: direct claim.
-            unsafe {
-                usbdevfs_ioctl_val(
-                    fd,
-                    USBDEVFS_CLAIMINTERFACE,
-                    descriptor.interface_number as u32,
-                )?;
+        match unsafe { usbdevfs_ioctl(fd, USBDEVFS_DISCONNECT_CLAIM, &mut disc as *mut _) } {
+            Ok(_) => {}
+            Err(error) if error.raw_os_error() == Some(libc::ENOTTY) => {
+                // An unavailable ioctl permits a legacy claim on this same fd.
+                // Busy/permission/disconnect failures are not capability probes.
+                unsafe {
+                    usbdevfs_ioctl_val(
+                        fd,
+                        USBDEVFS_CLAIMINTERFACE,
+                        descriptor.interface_number as u32,
+                    )?;
+                }
             }
+            Err(error) => return Err(error.into()),
         }
 
         // Set alternate setting if non-zero (Fastboot often uses alternate).
@@ -514,9 +588,9 @@ impl UsbfsFastbootDevice {
         }
 
         Ok(Self {
-            fd: dev_fd,
+            session: UsbfsSession::Open(dev_fd),
             descriptor,
-            serial: Self::read_serial_from_sysfs(bus_number, address),
+            serial,
             bus_number,
             address,
             timeout: Duration::from_secs(10),
@@ -525,20 +599,22 @@ impl UsbfsFastbootDevice {
 
     /// Read the serial number from sysfs.
     fn read_serial_from_sysfs(bus: u8, addr: u8) -> Option<String> {
-        let sysfs_dir = std::path::Path::new("/sys/bus/usb/devices");
-        let dir_entries = fs::read_dir(sysfs_dir).ok()?;
+        let dir_entries = fs::read_dir(USB_SYSFS_DEVICES).ok()?;
 
         for entry in dir_entries.flatten() {
-            let entry_path = entry.path();
-            let file_name = entry_path.file_name()?.to_str()?;
+            let file_name = entry.file_name();
+            let Some(file_name) = file_name.to_str() else {
+                continue;
+            };
             // Skip interfaces (e.g. "1-1:1.0") and host controllers (e.g. "usb1").
             if file_name.contains(':') || file_name.starts_with("usb") {
                 continue;
             }
-            let e_bus = read_sysfs_attr(&entry_path, "busnum")?;
-            let e_dev = read_sysfs_attr(&entry_path, "devnum")?;
-            if e_bus == bus.to_string() && e_dev == addr.to_string() {
-                return read_sysfs_attr(&entry_path, "serial");
+            let entry_path = entry.path();
+            let e_bus = read_sysfs_attr(&entry_path, "busnum").and_then(|s| s.parse().ok());
+            let e_dev = read_sysfs_attr(&entry_path, "devnum").and_then(|s| s.parse().ok());
+            if (e_bus, e_dev) == (Some(bus), Some(addr)) {
+                return read_sysfs_attr(&entry_path, "serial").filter(|s| !s.is_empty());
             }
         }
         None
@@ -600,6 +676,9 @@ impl BulkIo for UsbfsFastbootDevice {
                 reason: "bulk read endpoint is not IN".into(),
             });
         }
+        if buf.is_empty() {
+            return Ok(0);
+        }
         let timeout_ms = self.timeout.as_millis().min(u32::MAX as u128) as u32;
         let len = buf.len().min(16 * 1024); // AOSP read cap: 16 KiB
         let mut bulk = UsbdevfsBulkTransfer {
@@ -609,12 +688,7 @@ impl BulkIo for UsbfsFastbootDevice {
             _pad: 0,
             data: buf.as_mut_ptr(),
         };
-        let rc = unsafe { usbdevfs_ioctl(self.fd.as_raw_fd(), USBDEVFS_BULK, &mut bulk as *mut _) };
-        match rc {
-            // USBDEVFS_BULK returns the actual count, not an updated bulk.len.
-            Ok(actual) => Ok(actual as usize),
-            Err(e) => Err(map_io_error(e)),
-        }
+        self.session.transfer(&mut bulk)
     }
 
     fn bulk_write(
@@ -627,6 +701,9 @@ impl BulkIo for UsbfsFastbootDevice {
                 reason: "bulk write endpoint is not OUT".into(),
             });
         }
+        if buf.is_empty() {
+            return Ok(0);
+        }
         // USBDEVFS_BULK needs a mutable pointer even for writes.
         let timeout_ms = self.timeout.as_millis().min(u32::MAX as u128) as u32;
         let chunk_len = buf.len().min(256 * 1024); // AOSP write cap: 256 KiB
@@ -638,12 +715,7 @@ impl BulkIo for UsbfsFastbootDevice {
             _pad: 0,
             data: buf_copy.as_mut_ptr(),
         };
-        let rc = unsafe { usbdevfs_ioctl(self.fd.as_raw_fd(), USBDEVFS_BULK, &mut bulk as *mut _) };
-        match rc {
-            // USBDEVFS_BULK returns the actual count, not an updated bulk.len.
-            Ok(actual) => Ok(actual as usize),
-            Err(e) => Err(map_io_error(e)),
-        }
+        self.session.transfer(&mut bulk)
     }
 }
 
@@ -657,15 +729,14 @@ pub struct FastbootDeviceCandidate {
     pub bus_number: u8,
     pub address: u8,
     pub serial: Option<String>,
-    #[allow(dead_code)]
-    pub(crate) descriptor: UsbDescriptor,
+    descriptor: UsbDescriptor,
+    identity: NodeIdentity,
 }
 
 impl FastbootDeviceCandidate {
-    /// Open this candidate and return a fully‑claimed `UsbfsFastbootDevice`.
+    /// Revalidate this discovery snapshot before claiming its interface.
     pub fn open(self) -> Result<UsbfsFastbootDevice, UsbAndroidError> {
-        let dev_path = format!("/dev/bus/usb/{:03}/{:03}", self.bus_number, self.address);
-        UsbfsFastbootDevice::open_device_node(&dev_path, self.bus_number, self.address)
+        UsbfsFastbootDevice::open_device_node(self.bus_number, self.address, Some(&self))
     }
 }
 
@@ -681,6 +752,8 @@ pub enum UsbAndroidError {
     NoMatchingDevice { selector: String },
     #[error("more than one Fastboot USB device {scope} ({count} candidates); select one with -s")]
     AmbiguousDevice { scope: String, count: usize },
+    #[error("Fastboot USB candidate {bus_number:03}/{address:03} disappeared or changed before claim; select again")]
+    CandidateChanged { bus_number: u8, address: u8 },
     #[error("USB permission denied")]
     PermissionDenied,
     #[error("USB descriptor parse error: {0}")]
