@@ -609,10 +609,19 @@ fn erase_resolves_current_slot() {
         peer.send(&[b"OKAYyes"]);
         peer.expect(b"getvar:current-slot");
         peer.send(&[b"OKAYa"]);
+        // AOSP `erase` asks partition-type first; an ext4/f2fs answer prints
+        // the "Did you mean to fastboot format" warning (fastboot.cpp).
+        peer.expect(b"getvar:partition-type:boot_a");
+        peer.send(&[b"OKAYext4"]);
         peer.expect(b"erase:boot_a");
         peer.send(&[b"OKAYerased"]);
     });
     assert!(output.status.success(), "erase must target boot_a: {output:?}");
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains("******** Did you mean to fastboot format this ext4 partition?"),
+        "an ext4 partition-type must carry the AOSP warning: {output:?}"
+    );
 }
 
 #[test]
@@ -622,6 +631,8 @@ fn erase_fail_exits_nonzero_after_slot_resolution() {
         peer.send(&[b"OKAYyes"]);
         peer.expect(b"getvar:current-slot");
         peer.send(&[b"OKAYa"]);
+        peer.expect(b"getvar:partition-type:boot_a");
+        peer.send(&[b"OKAYraw"]);
         peer.expect(b"erase:boot_a");
         peer.send(&[b"INFOdiagnostic text", b"FAILterminal rejection"]);
         peer.expect_closed();
@@ -1103,6 +1114,8 @@ fn erase_action_line_uses_the_aosp_status_column() {
         peer.send(&[b"OKAYyes"]);
         peer.expect(b"getvar:current-slot");
         peer.send(&[b"OKAYa"]);
+        peer.expect(b"getvar:partition-type:boot_a");
+        peer.send(&[b"OKAYraw"]);
         peer.expect(b"erase:boot_a");
         peer.send(&[b"OKAYerased"]);
     });

@@ -157,6 +157,16 @@ def main():
     binary = sys.argv[1]
     out = sys.argv[2]
     wanted = sys.argv[3:]
+    known = {name for name, _, _ in CASES}
+    unknown = sorted(set(wanted) - known)
+    if unknown:
+        sys.exit(
+            f"unknown case(s) requested: {', '.join(unknown)}; "
+            f"known: {', '.join(sorted(known))}"
+        )
+    if len(set(wanted)) != len(wanted):
+        dupes = sorted({c for c in wanted if wanted.count(c) > 1})
+        sys.exit(f"duplicate case selection: {', '.join(dupes)}")
     os.makedirs(WORK, exist_ok=True)
     results = []
     for name, argv, scenario in CASES:
@@ -166,6 +176,8 @@ def main():
         results.append(run_case(binary, name, argv, scenario))
     with open(out, "w") as f:
         json.dump(results, f, indent=1)
+    if len(results) != len(wanted or CASES):
+        sys.exit(f"expected {len(wanted or CASES)} results, produced {len(results)}")
     print(f"wrote {out} ({len(results)} cases)")
 
 

@@ -663,15 +663,10 @@ fn download_and_boot_payload<T: FastbootTransport>(
     transport.send_cmd(&download_cmd)?;
     let dl_resp = transport.recv_response()?;
     match dl_resp {
-        fastboot_protocol::FastbootResponse::Data(expected_len) => {
-            if expected_len != file_size as u32 {
-                eprintln!(
-                    "[fastboot-rs] 错误: 设备请求 {} 字节，但 payload 为 {} 字节",
-                    expected_len, file_size
-                );
-                std::process::exit(1);
-            }
-        }
+        // AOSP `Download` sends the full buffer regardless of the size the
+        // DATA reply advertises; a short transfer is the device's decision
+        // to stop (fastboot_driver.cpp SendBuffer).
+        fastboot_protocol::FastbootResponse::Data(_) => {}
         fastboot_protocol::FastbootResponse::Fail(reason) => {
             eprintln!("[fastboot-rs] download 失败: {}", reason);
             std::process::exit(1);
@@ -756,15 +751,10 @@ fn download_and_flash_payload<T: FastbootTransport>(
     transport.send_cmd(&download_cmd)?;
     let dl_resp = transport.recv_response()?;
     match dl_resp {
-        fastboot_protocol::FastbootResponse::Data(expected_len) => {
-            if expected_len != file_size as u32 {
-                eprintln!(
-                    "[fastboot-rs] 错误: 设备请求 {} 字节，但 payload 为 {} 字节",
-                    expected_len, file_size
-                );
-                std::process::exit(1);
-            }
-        }
+        // AOSP `Download` sends the full buffer regardless of the size the
+        // DATA reply advertises; a short transfer is the device's decision
+        // to stop (fastboot_driver.cpp SendBuffer).
+        fastboot_protocol::FastbootResponse::Data(_) => {}
         fastboot_protocol::FastbootResponse::Fail(reason) => {
             eprintln!("[fastboot-rs] download 失败: {}", reason);
             std::process::exit(1);
@@ -1990,15 +1980,10 @@ fn flash_image_file<T: FastbootTransport>(
                 Err(e) => status_epilog_failed(&format!("status read failed: {e}")),
             };
             match dl_resp {
-                fastboot_protocol::FastbootResponse::Data(expected_len) => {
-                    if expected_len != payload.len() as u32 {
-                        status_epilog_failed(&format!(
-                            "device requested {expected_len} bytes, but sparse chunk {} is {} bytes",
-                            idx + 1,
-                            payload.len()
-                        ));
-                    }
-                }
+                // AOSP `Download` sends the full buffer regardless of the
+                // size the DATA reply advertises; a short transfer is the
+                // device's decision to stop (fastboot_driver.cpp SendBuffer).
+                fastboot_protocol::FastbootResponse::Data(_) => {}
                 fastboot_protocol::FastbootResponse::Fail(reason) => {
                     status_epilog_failed(&remote_error(&reason))
                 }
@@ -2080,13 +2065,10 @@ fn flash_image_file<T: FastbootTransport>(
             Err(e) => status_epilog_failed(&format!("status read failed: {e}")),
         };
         match dl_resp {
-            fastboot_protocol::FastbootResponse::Data(expected_len) => {
-                if expected_len != effective_size as u32 {
-                    status_epilog_failed(&format!(
-                        "device requested {expected_len} bytes, but the payload is {effective_size} bytes"
-                    ));
-                }
-            }
+            // AOSP `Download` sends the full buffer regardless of the size
+            // the DATA reply advertises; a short transfer is the device's
+            // decision to stop (fastboot_driver.cpp SendBuffer).
+            fastboot_protocol::FastbootResponse::Data(_) => {}
             fastboot_protocol::FastbootResponse::Fail(reason) => {
                 status_epilog_failed(&remote_error(&reason))
             }
@@ -2461,6 +2443,20 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 }
             };
             let wire_partition = resolve_wire_partition(&mut transport, &partition, &slot_selection)?;
+            // AOSP `erase` asks `partition-type:<resolved>` first and warns
+            // when the partition holds a formattable filesystem
+            // (fastboot.cpp: "Did you mean to fastboot format this %s
+            // partition?"; the generator table in fs.cpp is ext4 + f2fs).
+            if let Some(partition_type) =
+                try_getvar_value(&mut transport, &format!("partition-type:{wire_partition}"))
+            {
+                if matches!(partition_type.trim(), "ext4" | "f2fs") {
+                    eprintln!(
+                        "******** Did you mean to fastboot format this {} partition?",
+                        partition_type.trim()
+                    );
+                }
+            }
             let cmd = format!("erase:{}", wire_partition);
             // AOSP `Erase()`: `Erasing '<partition>'` around `erase:<partition>`.
             let erasing = status_prolog(&format_erasing_action(&wire_partition));
@@ -2980,15 +2976,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             transport.send_cmd(&download_cmd)?;
             let dl_resp = transport.recv_response()?;
             match dl_resp {
-                fastboot_protocol::FastbootResponse::Data(expected_len) => {
-                    if expected_len != file_size as u32 {
-                        eprintln!(
-                            "[fastboot-rs] 错误: 设备请求 {} 字节，但本地数据为 {} 字节",
-                            expected_len, file_size
-                        );
-                        std::process::exit(1);
-                    }
-                }
+                // AOSP `Download` sends the full buffer regardless of the
+                // size the DATA reply advertises; a short transfer is the
+                // device's decision to stop (fastboot_driver.cpp SendBuffer).
+                fastboot_protocol::FastbootResponse::Data(_) => {}
                 fastboot_protocol::FastbootResponse::Fail(reason) => {
                     eprintln!("[fastboot-rs] download 失败: {}", reason);
                     std::process::exit(1);

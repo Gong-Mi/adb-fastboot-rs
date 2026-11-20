@@ -40,6 +40,17 @@ def parts(r):
 def main():
     c = {r["case"]: r for r in json.load(open(sys.argv[1]))}
     r = {r["case"]: r for r in json.load(open(sys.argv[2]))}
+    if not c:
+        sys.exit(f"{sys.argv[1]} contains no cases — refusing a vacuous comparison")
+    if not r:
+        sys.exit(f"{sys.argv[2]} contains no cases — refusing a vacuous comparison")
+    only_c = sorted(set(c) - set(r))
+    only_r = sorted(set(r) - set(c))
+    if only_c or only_r:
+        sys.exit(
+            f"asymmetric case rosters — only in {sys.argv[1]}: {only_c}; "
+            f"only in {sys.argv[2]}: {only_r}"
+        )
     rows = []
     for case in c:
         if case not in r:
