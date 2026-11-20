@@ -564,7 +564,8 @@ impl BulkIo for UsbfsFastbootDevice {
         };
         let rc = unsafe { usbdevfs_ioctl(self.fd.as_raw_fd(), USBDEVFS_BULK, &mut bulk as *mut _) };
         match rc {
-            Ok(_) => Ok(bulk.len as usize),
+            // USBDEVFS_BULK returns the actual count, not an updated bulk.len.
+            Ok(actual) => Ok(actual as usize),
             Err(e) => Err(map_io_error(e)),
         }
     }
@@ -592,7 +593,8 @@ impl BulkIo for UsbfsFastbootDevice {
         };
         let rc = unsafe { usbdevfs_ioctl(self.fd.as_raw_fd(), USBDEVFS_BULK, &mut bulk as *mut _) };
         match rc {
-            Ok(_) => Ok(bulk.len as usize),
+            // USBDEVFS_BULK returns the actual count, not an updated bulk.len.
+            Ok(actual) => Ok(actual as usize),
             Err(e) => Err(map_io_error(e)),
         }
     }
