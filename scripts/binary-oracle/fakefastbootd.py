@@ -196,6 +196,12 @@ class Device:
             self.record({"actor": "erase", "partition": part, "resolved": key})
             self.send_msg("OKAY")
             return
+        if cmd == "upload" and self.scenario.get("staged_data"):
+            data = bytes.fromhex(self.scenario["staged_data"])
+            self.send_msg("DATA%08x" % len(data))
+            self.send_msg(data)
+            self.send_msg("OKAY")
+            return
         if cmd.startswith("fetch:"):
             spec = cmd[len("fetch:"):].rstrip("\x00")
             fields = spec.split(":")

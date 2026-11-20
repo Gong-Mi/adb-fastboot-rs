@@ -1,6 +1,6 @@
-use std::fs::File;
-use std::io::Read;
-use std::io::Write;
+use std::fs::{self, File, OpenOptions};
+use std::io::{self, Read, Write};
+use std::path::{Path, PathBuf};
 use std::sync::mpsc;
 use std::thread;
 use std::time::Duration;
@@ -309,6 +309,7 @@ enum Commands {
     },
     /// Fetch a partition image to a local file (AOSP fetch PARTITION OUT_FILE).
     /// With no range, queries partition-size and max-fetch-size and fetches in chunks.
+    /// Replaces OUT_FILE only after the complete fetch is acknowledged.
     Fetch {
         partition: String,
         out_file: String,
@@ -339,9 +340,10 @@ enum Commands {
         #[arg(long)]
         partition_type: Option<String>,
     },
-    /// Read staged data from the device into OUT_FILE (sends get_staged)
+    /// Read staged data from the device into OUT_FILE (sends upload).
+    #[command(visible_alias = "get_staged")]
     GetStaged {
-        /// Destination file for the staged bytes.
+        /// Destination for the staged bytes, replaced only on success.
         out_file: String,
     },
     /// Stage data onto the device for a subsequent command (reverse of get_staged).
@@ -955,6 +957,73 @@ fn resolve_wire_partition<T: FastbootTransport>(
     })
 }
 
+/// Receive into a sibling of the destination. Until the final rename, the
+/// output path is never opened for writing, even when it already exists.
+struct PendingOutput {
+    destination: PathBuf,
+    staging: PathBuf,
+    file: File,
+    published: bool,
+}
+
+impl PendingOutput {
+    fn new(destination: &Path) -> io::Result<Self> {
+        Self::check_destination(destination)?;
+        let parent = destination.parent().filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or(Path::new("."));
+        let mut options = OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
+        }
+        for sequence in 0..128 {
+            let staging = parent.join(format!(".fastboot-receive-{}-{sequence}.tmp", std::process::id()));
+            if staging.file_name() == destination.file_name() {
+                continue;
+            }
+            match options.open(&staging) {
+                Ok(file) => return Ok(Self {
+                    destination: destination.to_owned(),
+                    staging,
+                    file,
+                    published: false,
+                }),
+                Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
+                Err(e) => return Err(e),
+            }
+        }
+        Err(io::Error::new(io::ErrorKind::AlreadyExists, "no free fastboot staging filename"))
+    }
+
+    fn check_destination(destination: &Path) -> io::Result<()> {
+        match fs::symlink_metadata(destination) {
+            Ok(metadata) if metadata.is_file() => Ok(()),
+            Err(e) if e.kind() == io::ErrorKind::NotFound && destination.file_name().is_some() => Ok(()),
+            Err(e) => Err(e),
+            Ok(_) => Err(io::Error::new(io::ErrorKind::InvalidInput,
+                format!("output '{}' must be a regular file", destination.display()))),
+        }
+    }
+
+    fn publish(mut self) -> io::Result<()> {
+        self.file.sync_all()?;
+        Self::check_destination(&self.destination)?;
+        fs::rename(&self.staging, &self.destination)?;
+        self.published = true;
+        Ok(())
+    }
+}
+
+impl Drop for PendingOutput {
+    fn drop(&mut self) {
+        if !self.published {
+            let _ = fs::remove_file(&self.staging);
+        }
+    }
+}
+
 fn fetch_to_file(
     transport: &mut FastbootConnection,
     partition: &str,
@@ -966,18 +1035,35 @@ fn fetch_to_file(
     if size.is_some() && offset.is_none() {
         return Err("fetch size requires an offset".into());
     }
-    // AOSP `do_for_partitions()` resolves has-slot/current-slot before any
-    // sizing query: `partition-size:boot` does not exist on a slotted device.
+    if let (Some(start), Some(length)) = (offset, size) {
+        start.checked_add(length).ok_or("fetch range overflows u64")?;
+    }
+    // AOSP do_for_partitions resolves the slot before sizing the image.
     let partition = resolve_wire_partition(transport, partition, slot)?;
     let max_fetch_size = parse_max_download_size(&getvar_value(transport, "max-fetch-size")?)
         .ok_or("device returned an invalid max-fetch-size")? as u64;
+    // DATA carries an eight-digit size, regardless of the partition size.
+    let max_fetch_size = max_fetch_size.min(u64::from(u32::MAX));
     if max_fetch_size == 0 {
         return Err("device returned zero max-fetch-size".into());
     }
 
-    let (start, total) = match (offset, size) {
+    if let (Some(offset), None) = (offset, size) {
+        let mut output = PendingOutput::new(Path::new(out_file))?;
+        let command = fastboot_protocol::fetch(&partition, Some(offset), None);
+        transport.send_cmd(&command)?;
+        let data_size = recv_data_size(transport, "fetch")?;
+        if data_size > max_fetch_size {
+            return Err(format!("fetch returned {data_size} bytes, exceeding max-fetch-size {max_fetch_size}").into());
+        }
+        offset.checked_add(data_size).ok_or("fetch range overflows u64")?;
+        let response = receive_payload(transport, &mut output.file, data_size)?;
+        output.publish()?;
+        return Ok(response);
+    }
+
+    let (mut offset, mut remaining) = match (offset, size) {
         (Some(offset), Some(size)) => (offset, size),
-        (Some(offset), None) => (offset, max_fetch_size),
         (None, None) => {
             let partition_size = parse_max_download_size(&getvar_value(
                 transport,
@@ -988,90 +1074,72 @@ fn fetch_to_file(
         }
         _ => unreachable!(),
     };
-    if total == 0 {
+    if remaining == 0 {
         return Err("fetch range has zero size".into());
     }
 
-    let mut output = File::create(out_file)?;
-    if let (Some(offset), None) = (offset, size) {
-        let command = fastboot_protocol::fetch(&partition, Some(offset), None);
-        transport.send_cmd(&command)?;
-        let data_size = match recv_data_response(transport, "fetch")? {
-            fastboot_protocol::FastbootResponse::Data(size) if size > 0 => size as usize,
-            fastboot_protocol::FastbootResponse::Data(_) => return Err("fetch returned zero bytes".into()),
-            _ => unreachable!("recv_data_response only returns DATA"),
-        };
-        let mut remaining = data_size;
-        let mut buffer = [0u8; 1024 * 1024];
-        while remaining > 0 {
-            let read_size = remaining.min(buffer.len());
-            transport.read_exact(&mut buffer[..read_size])?;
-            output.write_all(&buffer[..read_size])?;
-            remaining -= read_size;
-        }
-        output.sync_data()?;
-        let response = transport.recv_response()?;
-        require_terminal_okay(&response)?;
-        return Ok(response);
-    }
-    let mut current_offset = start;
-    let mut remaining = total;
+    let mut output = PendingOutput::new(Path::new(out_file))?;
     let mut final_response = fastboot_protocol::FastbootResponse::Okay(String::new());
     while remaining > 0 {
         let chunk_size = remaining.min(max_fetch_size);
-        let command = fastboot_protocol::fetch(&partition, Some(current_offset), Some(chunk_size));
+        let command = fastboot_protocol::fetch(&partition, Some(offset), Some(chunk_size));
         transport.send_cmd(&command)?;
-        let response = recv_data_response(transport, "fetch")?;
-        let data_size = match response {
-            fastboot_protocol::FastbootResponse::Data(size) if size > 0 => size as u64,
-            fastboot_protocol::FastbootResponse::Data(_) => return Err("fetch returned zero bytes".into()),
-            _ => unreachable!("recv_data_response only returns DATA"),
-        };
-        if data_size > chunk_size {
-            return Err(format!("fetch returned {data_size} bytes, requested {chunk_size}").into());
-        }
-        let mut left = data_size as usize;
-        let mut buffer = [0u8; 1024 * 1024];
-        while left > 0 {
-            let read_size = left.min(buffer.len());
-            transport.read_exact(&mut buffer[..read_size])?;
-            output.write_all(&buffer[..read_size])?;
-            left -= read_size;
-        }
-        output.sync_data()?;
-        final_response = transport.recv_response()?;
-        require_terminal_okay(&final_response)?;
+        let data_size = recv_data_size(transport, "fetch")?;
         if data_size != chunk_size {
             return Err(format!("fetch returned {data_size} bytes, requested {chunk_size}").into());
         }
-        current_offset += chunk_size;
+        final_response = receive_payload(transport, &mut output.file, data_size)?;
+        offset += chunk_size;
         remaining -= chunk_size;
     }
+    output.publish()?;
     Ok(final_response)
 }
 
-/// Read the DATA status for commands whose response is followed by a byte payload.
-/// AOSP FastBootDriver::RunAndReadBuffer accepts INFO/TEXT packets before DATA and
-/// then reads exactly the advertised number of bytes. Keep that framing separate from
-/// the payload consumer so fetch and get_staged cannot accidentally treat INFO as DATA.
-fn recv_data_response(
+/// Both upload and fetch first require DATA, not a bare OKAY. INFO/TEXT
+/// remain status messages; the announced byte span is opaque payload.
+fn recv_data_size(
     transport: &mut FastbootConnection,
     operation: &str,
-) -> Result<fastboot_protocol::FastbootResponse, Box<dyn std::error::Error>> {
+) -> Result<u64, Box<dyn std::error::Error>> {
     let mut info_logs = Vec::new();
     let response = transport.recv_response_with_info(&mut info_logs)?;
     for info in info_logs {
         println!("[fastboot-rs] INFO {}", info);
     }
     match response {
-        fastboot_protocol::FastbootResponse::Data(size) => {
-            Ok(fastboot_protocol::FastbootResponse::Data(size))
-        }
+        fastboot_protocol::FastbootResponse::Data(size) if size > 0 => Ok(u64::from(size)),
+        fastboot_protocol::FastbootResponse::Data(_) => Err(format!("{operation} returned zero bytes").into()),
         fastboot_protocol::FastbootResponse::Fail(reason) => {
             Err(format!("{operation} failed: {reason}").into())
         }
         other => Err(format!("unexpected {operation} response: {other:?}").into()),
     }
+}
+
+fn receive_payload(
+    transport: &mut FastbootConnection,
+    output: &mut File,
+    size: u64,
+) -> Result<fastboot_protocol::FastbootResponse, Box<dyn std::error::Error>> {
+    // Keep USB reads large enough for the backend's bulk cap without putting
+    // a MiB array on the stack or allocating the entire advertised payload.
+    let mut buffer = vec![0u8; size.min(1024 * 1024) as usize];
+    let mut remaining = size;
+    while remaining > 0 {
+        let count = remaining.min(buffer.len() as u64) as usize;
+        if let Err(e) = transport.read_exact(&mut buffer[..count]) {
+            return if e.kind() == io::ErrorKind::UnexpectedEof {
+                Err(format!("truncated payload: {e}").into())
+            } else {
+                Err(e.into())
+            };
+        }
+        output.write_all(&buffer[..count])?;
+        remaining -= count as u64;
+    }
+    recv_and_print_info(transport)
+        .map_err(|error| format!("failed to receive terminal status: {error}").into())
 }
 
 fn recv_and_print_info(
@@ -2850,33 +2918,14 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     std::process::exit(1);
                 }
             };
-            transport.send_cmd("get_staged")?;
-            let data_size = match recv_data_response(&mut transport, "get_staged")? {
-                fastboot_protocol::FastbootResponse::Data(size) if size > 0 => size as usize,
-                fastboot_protocol::FastbootResponse::Data(_) => {
-                    return Err("get_staged failed: device returned zero bytes".into());
-                }
-                _ => unreachable!("recv_data_response only returns DATA"),
-            };
-            let mut output = File::create(&out_file)?;
-            let mut remaining = data_size;
-            let mut buffer = [0u8; 1024 * 1024];
-            while remaining > 0 {
-                let chunk_size = remaining.min(buffer.len());
-                transport.read_exact(&mut buffer[..chunk_size])?;
-                output.write_all(&buffer[..chunk_size])?;
-                remaining -= chunk_size;
-            }
-            output.sync_all()?;
-            let final_resp = transport.recv_response()?;
-            match final_resp {
-                fastboot_protocol::FastbootResponse::Okay(msg) => {
-                    println!("[fastboot-rs] GetStaged wrote {} bytes to '{}': {}", data_size, out_file, msg);
-                }
-                fastboot_protocol::FastbootResponse::Fail(reason) => {
-                    return Err(format!("get_staged failed after receiving data: {reason}").into());
-                }
-                other => return Err(format!("unexpected get_staged final response: {other:?}").into()),
+            let mut output = PendingOutput::new(Path::new(&out_file))?;
+            // AOSP CLI's `get_staged` calls FastBootDriver::Upload/FB_CMD_UPLOAD.
+            transport.send_cmd("upload")?;
+            let size = recv_data_size(&mut transport, "get_staged")?;
+            let response = receive_payload(&mut transport, &mut output.file, size)?;
+            output.publish()?;
+            if let fastboot_protocol::FastbootResponse::Okay(msg) = response {
+                println!("[fastboot-rs] GetStaged wrote {size} bytes to '{out_file}': {msg}");
             }
         }
         Commands::Stage { file } => {

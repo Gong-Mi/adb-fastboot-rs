@@ -284,6 +284,14 @@ impl FastbootTcpTransport {
         &mut self,
         info_logs: &mut Vec<String>,
     ) -> Result<FastbootResponse, FastbootTransportError> {
+        // A status begins a new FB01 message. Do not silently skip an
+        // oversized DATA payload's tail to accept the next OKAY.
+        if self.read_pos < self.read_buf.len() {
+            return Err(FastbootTransportError::Protocol(format!(
+                "{} unconsumed payload bytes before the next FB01 status",
+                self.read_buf.len() - self.read_pos,
+            )));
+        }
         loop {
             let mut len_buf = [0u8; 8];
             self.stream.read_exact(&mut len_buf)?;

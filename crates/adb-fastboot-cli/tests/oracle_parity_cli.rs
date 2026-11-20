@@ -520,6 +520,9 @@ fn adb_command_parity_with_c_reference() {
 // ---------------------------------------------------------------------------
 
 fn is_action(cmd: &str) -> bool {
+    if cmd == "upload" {
+        return true;
+    }
     const PREFIXES: [&str; 9] = [
         "download:",
         "flash:",
@@ -682,6 +685,7 @@ fn fastboot_command_parity_with_c_reference() {
         ("flash-download-fail", r#"{"fail_after_download": true}"#, &["flash", "boot", "IMG"]),
         ("erase-boot", "{}", &["erase", "boot"]),
         ("fetch-boot-out", "{}", &["fetch", "boot", "OUT"]),
+        ("get-staged-out", r#"{"staged_data":"004f4b4159ff44415441"}"#, &["get_staged", "OUT"]),
     ];
 
     for (name, scenario, argv) in cases {
@@ -730,6 +734,11 @@ fn fastboot_command_parity_with_c_reference() {
             c_trace.fetched, r_trace.fetched,
             "case `{name}`: fetched file content diverged (byte-exact comparison)"
         );
+        if *name == "get-staged-out" {
+            assert_eq!(r_run.rc(), 0, "upload must succeed on both CLIs");
+            assert_eq!(r_trace.actions, ["upload"]);
+            assert_eq!(r_trace.fetched.as_deref(), Some(b"\0OKAY\xffDATA".as_slice()));
+        }
 
         eprintln!(
             "ok  fastboot/{name}: rc={} actions={:?} queries={:?} boot_a={:?} fetched={}",
