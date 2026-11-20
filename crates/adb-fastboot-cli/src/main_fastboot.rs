@@ -151,6 +151,10 @@ struct Cli {
     #[arg(short = 'v', long, global = true)]
     verbose: bool,
 
+    /// Replace the DTB when repacking a vendor_boot ramdisk.
+    #[arg(long, global = true, value_name = "DTB")]
+    dtb: Option<PathBuf>,
+
     /// Don't buffer stdout/stderr (AOSP --unbuffered).
     #[arg(long, global = true)]
     unbuffered: bool,
@@ -241,6 +245,7 @@ enum Commands {
     },
     /// Flash partition with image. If FILE is not specified, looks up ANDROID_PRODUCT_OUT
     /// environment variable (AOSP-style) to find <ANDROID_PRODUCT_OUT>/<partition>.img
+    /// Use vendor_boot:RAMDISK with a replacement fragment file to repack vendor_boot.
     Flash {
         partition: String,
         file: Option<String>,
@@ -1040,13 +1045,7 @@ fn fetch_to_file(
     }
     // AOSP do_for_partitions resolves the slot before sizing the image.
     let partition = resolve_wire_partition(transport, partition, slot)?;
-    let max_fetch_size = parse_max_download_size(&getvar_value(transport, "max-fetch-size")?)
-        .ok_or("device returned an invalid max-fetch-size")? as u64;
-    // DATA carries an eight-digit size, regardless of the partition size.
-    let max_fetch_size = max_fetch_size.min(u64::from(u32::MAX));
-    if max_fetch_size == 0 {
-        return Err("device returned zero max-fetch-size".into());
-    }
+    let max_fetch_size = max_fetch_size(transport)?;
 
     if let (Some(offset), None) = (offset, size) {
         let mut output = PendingOutput::new(Path::new(out_file))?;
@@ -1062,37 +1061,61 @@ fn fetch_to_file(
         return Ok(response);
     }
 
-    let (mut offset, mut remaining) = match (offset, size) {
+    let (offset, size) = match (offset, size) {
         (Some(offset), Some(size)) => (offset, size),
-        (None, None) => {
-            let partition_size = parse_max_download_size(&getvar_value(
-                transport,
-                &format!("partition-size:{partition}"),
-            )?)
-            .ok_or("device returned an invalid partition-size")? as u64;
-            (0, partition_size)
-        }
+        (None, None) => (0, fetch_partition_size(transport, &partition)?),
         _ => unreachable!(),
     };
-    if remaining == 0 {
+    if size == 0 {
         return Err("fetch range has zero size".into());
     }
 
     let mut output = PendingOutput::new(Path::new(out_file))?;
+    let response = fetch_range(transport, &partition, &mut output.file, offset, size, max_fetch_size)?;
+    output.publish()?;
+    Ok(response)
+}
+
+fn max_fetch_size(transport: &mut FastbootConnection) -> Result<u64, Box<dyn std::error::Error>> {
+    let size = parse_max_download_size(&getvar_value(transport, "max-fetch-size")?)
+        .ok_or("device returned an invalid max-fetch-size")? as u64;
+    if size == 0 {
+        return Err("device returned zero max-fetch-size".into());
+    }
+    // DATA carries an eight-digit size, regardless of the partition size.
+    Ok(size.min(u64::from(u32::MAX)))
+}
+
+fn fetch_partition_size(
+    transport: &mut FastbootConnection,
+    partition: &str,
+) -> Result<u64, Box<dyn std::error::Error>> {
+    parse_max_download_size(&getvar_value(transport, &format!("partition-size:{partition}"))?)
+        .map(|size| size as u64)
+        .ok_or_else(|| "device returned an invalid partition-size".into())
+}
+
+fn fetch_range(
+    transport: &mut FastbootConnection,
+    partition: &str,
+    output: &mut impl Write,
+    mut offset: u64,
+    mut remaining: u64,
+    chunk_limit: u64,
+) -> Result<fastboot_protocol::FastbootResponse, Box<dyn std::error::Error>> {
     let mut final_response = fastboot_protocol::FastbootResponse::Okay(String::new());
     while remaining > 0 {
-        let chunk_size = remaining.min(max_fetch_size);
-        let command = fastboot_protocol::fetch(&partition, Some(offset), Some(chunk_size));
+        let chunk_size = remaining.min(chunk_limit);
+        let command = fastboot_protocol::fetch(partition, Some(offset), Some(chunk_size));
         transport.send_cmd(&command)?;
         let data_size = recv_data_size(transport, "fetch")?;
         if data_size != chunk_size {
             return Err(format!("fetch returned {data_size} bytes, requested {chunk_size}").into());
         }
-        final_response = receive_payload(transport, &mut output.file, data_size)?;
+        final_response = receive_payload(transport, output, data_size)?;
         offset += chunk_size;
         remaining -= chunk_size;
     }
-    output.publish()?;
     Ok(final_response)
 }
 
@@ -1119,7 +1142,7 @@ fn recv_data_size(
 
 fn receive_payload(
     transport: &mut FastbootConnection,
-    output: &mut File,
+    output: &mut impl Write,
     size: u64,
 ) -> Result<fastboot_protocol::FastbootResponse, Box<dyn std::error::Error>> {
     // Keep USB reads large enough for the backend's bulk cap without putting
@@ -2265,8 +2288,131 @@ fn stored_network_target() -> Option<String> {
     })
 }
 
+// Bound the in-memory fetch and repack on a mobile host. Oversized images
+// fail before any payload download; this is not a sparse flash route.
+const MAX_VENDOR_BOOT_REPACK_SIZE: u64 = 256 * 1024 * 1024;
+
+fn vendor_ramdisk_target(partition: &str) -> Option<(&str, &str)> {
+    let (base, name) = partition.split_once(':')?;
+    matches!(base, "vendor_boot" | "vendor_boot_a" | "vendor_boot_b").then_some((base, name))
+}
+
+fn validate_repack_slot(base: &str, slot: &fastboot_protocol::SlotSelection) -> Result<(), String> {
+    use fastboot_protocol::SlotSelection;
+    match slot {
+        SlotSelection::Current => Ok(()),
+        SlotSelection::Named(name) if name == "a" || name == "b" => {
+            if let Some(suffix) = base.strip_prefix("vendor_boot_") {
+                if suffix != name {
+                    return Err(format!("vendor_boot partition slot {suffix} conflicts with --slot={name}"));
+                }
+            }
+            Ok(())
+        }
+        _ => Err("vendor_boot repack supports only one slot (a or b)".into()),
+    }
+}
+
+fn resolve_repack_partition(
+    transport: &mut FastbootConnection,
+    base: &str,
+    slot: &fastboot_protocol::SlotSelection,
+) -> Result<String, Box<dyn std::error::Error>> {
+    if base != "vendor_boot" {
+        // A literal vendor_boot_a/b is already resolved; never re-suffix it.
+        return Ok(base.to_owned());
+    }
+    let has_slot = getvar_value(transport, "has-slot:vendor_boot")?;
+    match (has_slot.trim(), slot) {
+        ("no", fastboot_protocol::SlotSelection::Current) => Ok(base.to_owned()),
+        ("no", _) => Err("device reports vendor_boot has no slots; --slot cannot be honored".into()),
+        ("yes", _) => {
+            let selected = match slot {
+                fastboot_protocol::SlotSelection::Named(name) => name.to_owned(),
+                _ => getvar_value(transport, "current-slot")?,
+            };
+            let selected = selected.trim().strip_prefix('_').unwrap_or(selected.trim());
+            if !matches!(selected, "a" | "b") {
+                return Err(format!("unsupported vendor_boot slot {selected:?}").into());
+            }
+            Ok(format!("vendor_boot_{selected}"))
+        }
+        _ => Err("unexpected has-slot:vendor_boot reply".into()),
+    }
+}
+
+fn read_repack_input(path: &Path, label: &str) -> Result<Vec<u8>, Box<dyn std::error::Error>> {
+    if !fs::metadata(path)?.is_file() {
+        return Err(format!("replacement {label} must be a regular file").into());
+    }
+    let file = File::open(path)?;
+    let bytes = file.metadata()?.len();
+    if bytes == 0 || bytes > MAX_VENDOR_BOOT_REPACK_SIZE {
+        return Err(format!("invalid replacement {label} size: {bytes} bytes").into());
+    }
+    let mut input = Vec::new();
+    file.take(MAX_VENDOR_BOOT_REPACK_SIZE + 1).read_to_end(&mut input)?;
+    if input.len() as u64 != bytes {
+        return Err(format!("replacement {label} changed size while reading").into());
+    }
+    if input.starts_with(&fastboot_protocol::SPARSE_HEADER_MAGIC.to_le_bytes()) {
+        return Err(format!("sparse replacement {label} is not supported").into());
+    }
+    Ok(input)
+}
+
+fn flash_vendor_ramdisk(
+    transport: &mut FastbootConnection,
+    target: &str,
+    name: &str,
+    ramdisk: &[u8],
+    dtb: Option<&[u8]>,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let fetch_limit = max_fetch_size(transport)?;
+    let size = fetch_partition_size(transport, target)?;
+    if size == 0 || size > MAX_VENDOR_BOOT_REPACK_SIZE {
+        return Err(format!("invalid vendor_boot partition size for repack: {size} bytes").into());
+    }
+    let mut original = Vec::new();
+    original.try_reserve_exact(size as usize)?;
+    fetch_range(transport, target, &mut original, 0, size, fetch_limit)?;
+    let repacked = fastboot_protocol::vendor_boot::repack_vendor_ramdisk(&original, name, ramdisk, dtb)
+        .map_err(|error| format!("vendor_boot repack failed: {error}"))?;
+    drop(original);
+
+    let max_download = parse_max_download_size(&getvar_value(transport, "max-download-size")?)
+        .ok_or("device returned an invalid max-download-size")?;
+    if repacked.len() > max_download {
+        return Err(format!("repacked vendor_boot exceeds max-download-size {max_download}; sparse repack is not supported").into());
+    }
+
+    let sending = status_prolog(&format_sending_action(target, repacked.len()));
+    transport.send_cmd(&fastboot_protocol::download(repacked.len() as u32))?;
+    let accepted = recv_data_size(transport, "vendor_boot download")?;
+    if accepted != repacked.len() as u64 {
+        return Err(format!("vendor_boot download accepted {accepted} of {} bytes", repacked.len()).into());
+    }
+    for chunk in repacked.chunks(1024 * 1024) {
+        transport.write_all(chunk)?;
+    }
+    transport.flush()?;
+    recv_and_print_info(transport)?;
+    status_epilog_okay(sending);
+
+    let writing = status_prolog(&format_writing_action(target));
+    transport.send_cmd(&fastboot_protocol::flash(target))?;
+    recv_and_print_info(transport)?;
+    status_epilog_okay(writing);
+    Ok(())
+}
+
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let cli = Cli::parse();
+    if cli.dtb.is_some()
+        && !matches!(&cli.command, Some(Commands::Flash { partition, .. }) if vendor_ramdisk_target(partition).is_some())
+    {
+        return Err("--dtb requires flash vendor_boot:RAMDISK with a replacement file".into());
+    }
     let addr = if cli.serial.is_some() || cli.usb {
         resolve_target_addr(cli.serial.as_deref(), 5554)?
     } else {
@@ -2448,6 +2594,22 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
         Commands::Flash { partition, file } => {
             let started = std::time::Instant::now();
+            let repack = vendor_ramdisk_target(&partition);
+            if repack.is_none() && partition.starts_with("vendor_boot_") && partition.contains(':') {
+                return Err("vendor_boot repack requires an unslotted target or slot a/b".into());
+            }
+            let replacement = if let Some((base, name)) = repack {
+                validate_repack_slot(base, &slot_selection)?;
+                if name.is_empty() || name.len() > 32 || name.contains(':') {
+                    return Err("invalid vendor_boot ramdisk selector".into());
+                }
+                let path = file.as_deref().ok_or("vendor_boot ramdisk replacement requires a file")?;
+                let ramdisk = read_repack_input(Path::new(path), "ramdisk")?;
+                let dtb = cli.dtb.as_deref().map(|path| read_repack_input(path, "DTB")).transpose()?;
+                Some((base, name, ramdisk, dtb))
+            } else {
+                None
+            };
             let image_path = match fastboot_protocol::resolve_image_path(
                 &partition,
                 file.as_deref(),
@@ -2469,8 +2631,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             };
             println!("[fastboot-rs] Connected to fastboot target {}", addr);
 
-            let wire_partition = resolve_wire_partition(&mut transport, &partition, &slot_selection)?;
-            flash_image_file(&mut transport, &partition, &wire_partition, &image_path, &gopts)?;
+            if let Some((base, name, ramdisk, dtb)) = replacement {
+                let target = resolve_repack_partition(&mut transport, base, &slot_selection)?;
+                flash_vendor_ramdisk(&mut transport, &target, name, &ramdisk, dtb.as_deref())?;
+            } else {
+                let wire_partition = resolve_wire_partition(&mut transport, &partition, &slot_selection)?;
+                flash_image_file(&mut transport, &partition, &wire_partition, &image_path, &gopts)?;
+            }
             // AOSP Epilog(): every successful command ends with the total time.
             print_finished(started);
         }

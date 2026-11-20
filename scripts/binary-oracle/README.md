@@ -15,6 +15,8 @@ scripts/binary-oracle/
   record_proxy.py         # 协议无关录包代理（闭源参考件专用入口）
   run_matrix.py           # adb 命令矩阵 -> 一条 JSON/用例
   run_fb_matrix.py        # fastboot 命令矩阵 -> 一条 JSON/用例
+  run_vendor_boot_parity.py # 在回环假设备上对比实际下载并写入的 vendor_boot 镜像
+  vendor_boot_repack_reference.cpp # 用 AOSP 原版重打包逻辑生成独立参考
   diff_report.py          # 两份 adb 结果差异表
   diff_fb.py              # 两份 fastboot 结果差异表（wire / side / state / rc 分类）
   examples/
@@ -79,6 +81,36 @@ python3 scripts/binary-oracle/diff_fb.py out/c.json out/r.json out/diff.md
 **oracle 只认"独立实现"**。拿 Rust 实现去跑两次再比对是自证，不在本夹具的
 主张范围内；`examples/fake_fastboot_client.py` 只用于验证夹具自身，README 与
 PR 里都不把它当 oracle。
+
+#### vendor_boot v3/v4 重打包
+
+用 Android 17 `system/core`（`android-17.0.0_r1`）的原版
+`fastboot/vendor_boot_img_utils.cpp` 编译参考程序。下面的 Termux 例子复用已构建的
+android-tools 35.0.2 `libbase`/`liblog` 及头文件；`AOSP_CORE`、`TOOLS_VENDOR`、
+`TOOLS_BUILD` 与 `OUT` 均由调用者设置成绝对路径，`OUT` 是新建的私有目录：
+
+```sh
+FB="$AOSP_CORE/fastboot"
+V="$TOOLS_VENDOR"
+LIBRARY_PATH="$PREFIX/lib:/system/lib64" clang++ -std=gnu++17 -O2 \
+  -DFMT_HEADER_ONLY -D__TERMUX__ -I "$FB" \
+  -isystem "$V/libbase/include" -isystem "$V/mkbootimg/include/bootimg" \
+  -isystem "$V/avb" -isystem "$V/fmtlib/include" \
+  scripts/binary-oracle/vendor_boot_repack_reference.cpp "$FB/vendor_boot_img_utils.cpp" \
+  "$TOOLS_BUILD/liblibbase.a" "$TOOLS_BUILD/libliblog.a" -o "$OUT/vendor-boot-reference"
+
+python3 -B scripts/binary-oracle/run_vendor_boot_parity.py /path/to/fastboot-rs \
+  --reference "$OUT/vendor-boot-reference" --output "$OUT/cases"
+```
+
+参考程序只修改夹具传入的一次性镜像副本。用例要求先从约定槽位取回原镜像，再把重打包后的
+完整镜像发给假设备，最后比较分区实际接收的全部字节。可选 `--c-fastboot` 另跑 35.0.2
+CLI 的共同行为；它不支持替换 vendor_boot 的 DTB，所以 DTB 对拍使用 Android 17 C++ 原版。
+测试保留帧、镜像、错误原因和哈希；不启动 fastbootd 或刷写物理设备。
+
+Rust 路径只接收显式指定的普通文件，拒绝冲突槽位、不合法的片段布局、超出原容量、超过
+`max-download-size` 和稀疏片段。不尝试自动切换槽位或模式，不重新签名；保留旧 AVB footer
+的字节不等于修改后的镜像通过验证。
 
 ### B. 只有闭源件：录包当代替品
 
