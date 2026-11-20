@@ -21,7 +21,12 @@ pub const MIN_UDP_PACKET_SIZE: usize = 512;
 pub const HOST_MAX_UDP_PACKET_SIZE: usize = 8192;
 pub const DEFAULT_UDP_PACKET_SIZE: usize = MIN_UDP_PACKET_SIZE;
 pub const DEFAULT_UDP_TIMEOUT: Duration = Duration::from_millis(500);
-pub const DEFAULT_UDP_MAX_RETRIES: usize = 120;
+/// AOSP `kMaxConnectAttempts`: query attempts before declaring the target
+/// absent, so a dead endpoint fails fast instead of stalling the CLI.
+pub const UDP_CONNECT_ATTEMPTS: usize = 4;
+/// AOSP `kMaxTransmissionAttempts` (60s / 500ms): per-packet attempts once
+/// the target has answered the query.
+pub const DEFAULT_UDP_MAX_RETRIES: usize = 60 * 1000 / 500;
 
 /// Header structure for Fastboot UDP packets.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -42,27 +47,21 @@ impl UdpHeader {
         [self.id, self.flags, seq_bytes[0], seq_bytes[1]]
     }
 
-    /// Encode into 2-byte header: [flags, seq_lo]
-    pub fn encode_2byte(&self) -> [u8; 2] {
-        [self.flags, (self.seq & 0xff) as u8]
-    }
-
-    /// Decode header from byte slice. Supports both 4-byte and 2-byte framing.
+    /// Decode a 4-byte header: [id, flags, seq_hi, seq_lo].
+    ///
+    /// AOSP `udp.cpp` rejects anything below the header size with
+    /// "protocol error: incomplete header"; there is no short-header
+    /// dialect on the wire.
     pub fn decode(buf: &[u8]) -> Result<(Self, usize), FastbootTransportError> {
-        if buf.len() >= 4 {
-            let id = buf[0];
-            let flags = buf[1];
-            let seq = u16::from_be_bytes([buf[2], buf[3]]);
-            Ok((Self { id, flags, seq }, 4))
-        } else if buf.len() >= 2 {
-            let flags = buf[0];
-            let seq = buf[1] as u16;
-            Ok((Self { id: UDP_ID_FASTBOOT, flags, seq }, 2))
-        } else {
-            Err(FastbootTransportError::Protocol(
-                "UDP header too short".to_string(),
-            ))
+        if buf.len() < UDP_HEADER_LEN {
+            return Err(FastbootTransportError::Protocol(
+                "protocol error: incomplete header".to_string(),
+            ));
         }
+        let id = buf[0];
+        let flags = buf[1];
+        let seq = u16::from_be_bytes([buf[2], buf[3]]);
+        Ok((Self { id, flags, seq }, UDP_HEADER_LEN))
     }
 }
 
@@ -139,15 +138,19 @@ impl FastbootUdpTransport {
             source: e,
         })?;
 
-        socket.set_read_timeout(Some(timeout)).ok();
-        socket.set_write_timeout(Some(timeout)).ok();
+        // AOSP pins the per-response wait at 500ms (kResponseTimeoutMs): a
+        // larger caller timeout is clamped down so the handshake stays inside
+        // the AOSP attempt budgets; `set_timeout` can widen it afterwards.
+        let response_timeout = timeout.min(DEFAULT_UDP_TIMEOUT);
+        socket.set_read_timeout(Some(response_timeout)).ok();
+        socket.set_write_timeout(Some(response_timeout)).ok();
 
         let mut transport = Self {
             socket,
             target_addr,
             seq: 0,
             max_packet_size: DEFAULT_UDP_PACKET_SIZE,
-            timeout,
+            timeout: response_timeout,
             max_retries: DEFAULT_UDP_MAX_RETRIES,
             read_buf: Vec::new(),
             read_pos: 0,
@@ -185,41 +188,78 @@ impl FastbootUdpTransport {
         self.max_packet_size
     }
 
-    /// Send a logical packet, handling AOSP continuation packets and retransmissions.
+    /// Send a logical packet with the transmission attempt budget.
     pub fn send_packet_with_ack(
         &mut self,
         id: u8,
         flags: u8,
         payload: &[u8],
     ) -> Result<Vec<u8>, FastbootTransportError> {
+        self.send_packet_with_attempts(id, flags, payload, self.max_retries)
+    }
+
+    /// AOSP `SendData`/`SendSinglePacketHelper`: each attempt sends once and
+    /// then keeps receiving until a matching response or the response
+    /// timeout. Mismatched packets (wrong id/sequence, stale or duplicate)
+    /// are ignored without resending; sub-header datagrams are a hard
+    /// protocol error; exhaustion reports "no response from target"; a
+    /// terminal device error reports "target reported error: <text>".
+    fn send_packet_with_attempts(
+        &mut self,
+        id: u8,
+        flags: u8,
+        payload: &[u8],
+        attempts: usize,
+    ) -> Result<Vec<u8>, FastbootTransportError> {
         let mut tx_id = id;
-        let mut tx = payload;
+        let mut tx: &[u8] = payload;
         let mut tx_flags = flags;
         let mut result = Vec::new();
         let mut error_data = Vec::new();
         loop {
             let expected_seq = self.seq;
-            let header = UdpHeader::new(tx_id, tx_flags, expected_seq).encode_4byte();
-            let mut packet = Vec::with_capacity(UDP_HEADER_LEN + tx.len());
-            packet.extend_from_slice(&header);
+            let mut packet = UdpHeader::new(tx_id, tx_flags, expected_seq).encode_4byte().to_vec();
             packet.extend_from_slice(tx);
             let mut matched = None;
-            let mut last_err = None;
-            for _ in 0..=self.max_retries {
+            let mut attempts_left = attempts;
+            while attempts_left > 0 {
+                attempts_left -= 1;
                 self.socket.send(&packet).map_err(FastbootTransportError::Io)?;
-                let mut recv_buf = vec![0u8; HOST_MAX_UDP_PACKET_SIZE];
-                match self.socket.recv(&mut recv_buf) {
-                    Ok(n) => {
-                        let (resp, hlen) = UdpHeader::decode(&recv_buf[..n])?;
-                        if resp.seq != expected_seq || (resp.id != tx_id && resp.id != UDP_ID_ERROR) { continue; }
-                        matched = Some((resp, recv_buf[hlen..n].to_vec()));
-                        break;
+                // One response window: keep receiving until a matching packet
+                // arrives; mismatches never trigger a resend (AOSP Matches()).
+                loop {
+                    let mut recv_buf = vec![0u8; HOST_MAX_UDP_PACKET_SIZE];
+                    match self.socket.recv(&mut recv_buf) {
+                        Ok(n) => {
+                            if n < UDP_HEADER_LEN {
+                                return Err(FastbootTransportError::Protocol(
+                                    "protocol error: incomplete header".to_string(),
+                                ));
+                            }
+                            let (resp, hlen) = UdpHeader::decode(&recv_buf[..n])?;
+                            if resp.seq == expected_seq
+                                && (resp.id == tx_id || resp.id == UDP_ID_ERROR)
+                            {
+                                matched = Some((resp, recv_buf[hlen..n].to_vec()));
+                                break;
+                            }
+                        }
+                        Err(e)
+                            if e.kind() == std::io::ErrorKind::TimedOut
+                                || e.kind() == std::io::ErrorKind::WouldBlock =>
+                        {
+                            break;
+                        }
+                        Err(e) => return Err(FastbootTransportError::Io(e)),
                     }
-                    Err(e) if e.kind() == std::io::ErrorKind::TimedOut || e.kind() == std::io::ErrorKind::WouldBlock => last_err = Some(e),
-                    Err(e) => return Err(FastbootTransportError::Io(e)),
+                }
+                if matched.is_some() {
+                    break;
                 }
             }
-            let (resp, data) = matched.ok_or_else(|| FastbootTransportError::Io(last_err.unwrap_or_else(|| std::io::Error::new(std::io::ErrorKind::TimedOut, "UDP retransmission limit reached"))))?;
+            let (resp, data) = matched.ok_or_else(|| {
+                FastbootTransportError::Protocol("no response from target".to_string())
+            })?;
             self.seq = self.seq.wrapping_add(1);
             if resp.id == UDP_ID_ERROR {
                 error_data.extend_from_slice(&data);
@@ -227,11 +267,17 @@ impl FastbootUdpTransport {
                 result.extend_from_slice(&data);
             }
             if resp.flags & UDP_FLAG_CONTINUATION == 0 {
-                if !error_data.is_empty() {
-                    return Err(FastbootTransportError::Protocol(format!("UDP Error response from target: {}", String::from_utf8_lossy(&error_data))));
+                // AOSP checks the terminal packet's id, not accumulated data.
+                if resp.id == UDP_ID_ERROR {
+                    return Err(FastbootTransportError::Protocol(format!(
+                        "target reported error: {}",
+                        String::from_utf8_lossy(&error_data)
+                    )));
                 }
                 return Ok(result);
             }
+            // Continuation: prompt with an empty packet at the next sequence;
+            // AOSP resets the attempt budget for the continuation.
             tx_id = resp.id;
             tx = &[];
             tx_flags = UDP_FLAG_NONE;
@@ -240,7 +286,9 @@ impl FastbootUdpTransport {
 
     /// Perform AOSP Query + Init handshake if supported by target.
     fn perform_handshake(&mut self) -> Result<(), FastbootTransportError> {
-        let query = self.send_packet_with_ack(UDP_ID_QUERY, UDP_FLAG_NONE, &[])?;
+        // AOSP kMaxConnectAttempts: a small budget so an absent target fails
+        // fast instead of retrying the query for the full minute.
+        let query = self.send_packet_with_attempts(UDP_ID_QUERY, UDP_FLAG_NONE, &[], UDP_CONNECT_ATTEMPTS)?;
         if query.len() < 2 {
             return Err(FastbootTransportError::Protocol("invalid query response from target".into()));
         }
@@ -342,13 +390,15 @@ mod tests {
     }
 
     #[test]
-    fn test_udp_header_decode_2byte() {
-        let raw = [UDP_FLAG_NONE, 0x42];
-        let (decoded, len) = UdpHeader::decode(&raw).unwrap();
-        assert_eq!(len, 2);
-        assert_eq!(decoded.id, UDP_ID_FASTBOOT);
-        assert_eq!(decoded.flags, UDP_FLAG_NONE);
-        assert_eq!(decoded.seq, 0x42);
+    fn test_udp_header_rejects_short_and_dialect_headers() {
+        for length in 0..4 {
+            let raw = vec![0x03u8; length];
+            let error = UdpHeader::decode(&raw).unwrap_err();
+            assert!(
+                error.to_string().contains("incomplete header"),
+                "AOSP rejects sub-header datagrams: {error}"
+            );
+        }
     }
 
     #[test]
