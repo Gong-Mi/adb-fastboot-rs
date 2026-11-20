@@ -8,11 +8,13 @@
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include <string.h>
 #include <sys/ioctl.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
 
 enum { CLAIM = 1, CLAIM_FALLBACK, ALT, BULK_IN, BULK_OUT };
+#define MAX_NODES 8
 
 static int fail(int error) {
     errno = error;
@@ -69,11 +71,48 @@ static int rpc_fd(void) {
     return (int)fd;
 }
 
+/* Resolve which private fixture node (0..N-1) the ioctl fd refers to. */
+static int fixture_node(int fd) {
+    const char *list = getenv("FASTBOOT_TEST_NODES");
+    if (!list || !*list) return reject("FASTBOOT_TEST_NODES is not set");
+    char *copy = strdup(list);
+    if (!copy) return reject("out of memory");
+
+    struct stat opened;
+    if (fstat(fd, &opened) != 0 || !S_ISREG(opened.st_mode)) {
+        free(copy);
+        return reject("USB ioctl fd is not a private fixture inode");
+    }
+
+    int index = -1;
+    char *save = NULL;
+    int i = 0;
+    for (const char *path = strtok_r(copy, ":", &save); path;
+         path = strtok_r(NULL, ":", &save), i++) {
+        if (i >= MAX_NODES) {
+            free(copy);
+            return reject("too many fixture nodes");
+        }
+        struct stat node;
+        if (stat(path, &node) != 0 || !S_ISREG(node.st_mode)) {
+            free(copy);
+            return reject("fixture node is not a regular file");
+        }
+        if (node.st_dev == opened.st_dev && node.st_ino == opened.st_ino) {
+            index = i;
+            break;
+        }
+    }
+    free(copy);
+    if (index < 0) return reject("USB ioctl fd is not a private fixture inode");
+    return index;
+}
+
 /* One synchronous exchange from the Fastboot CLI thread. All fields big-endian. */
-static int rpc(uint32_t op, uint32_t a, uint32_t b, uint32_t timeout, void *data) {
+static int rpc(int node, uint32_t op, uint32_t a, uint32_t b, uint32_t timeout, void *data) {
     int fd = rpc_fd();
     if (fd < 0) return -1;
-    const uint32_t header[] = {htonl(op), htonl(a), htonl(b), htonl(timeout)};
+    const uint32_t header[] = {htonl(op), htonl((uint32_t)node), htonl(a), htonl(b), htonl(timeout)};
     uint32_t reply;
     if (send_all(fd, header, sizeof(header)) < 0 ||
         (op == BULK_OUT && send_all(fd, data, b) < 0) ||
@@ -105,13 +144,8 @@ int ioctl(int fd, unsigned long request, ...) {
         return reject("unsupported USB ioctl");
     }
 
-    const char *path = getenv("FASTBOOT_TEST_NODE");
-    struct stat fixture, opened;
-    if (!path || lstat(path, &fixture) != 0 || fstat(fd, &opened) != 0 ||
-        !S_ISREG(fixture.st_mode) || !S_ISREG(opened.st_mode) ||
-        fixture.st_dev != opened.st_dev || fixture.st_ino != opened.st_ino) {
-        return reject("USB ioctl fd is not the private fixture inode");
-    }
+    int node = fixture_node(fd);
+    if (node < 0) return node;
 
     va_list ap;
     va_start(ap, request);
@@ -123,20 +157,20 @@ int ioctl(int fd, unsigned long request, ...) {
     case USBDEVFS_DISCONNECT_CLAIM: {
         const struct usbdevfs_disconnect_claim *claim = arg;
         if (claim->driver[0]) return reject("unexpected driver restriction");
-        return rpc(CLAIM, claim->interface, claim->flags, 0, NULL);
+        return rpc(node, CLAIM, claim->interface, claim->flags, 0, NULL);
     }
     case USBDEVFS_CLAIMINTERFACE:
-        return rpc(CLAIM_FALLBACK, *(const unsigned int *)arg, 0, 0, NULL);
+        return rpc(node, CLAIM_FALLBACK, *(const unsigned int *)arg, 0, 0, NULL);
     case USBDEVFS_SETINTERFACE: {
         const struct usbdevfs_setinterface *alt = arg;
-        return rpc(ALT, alt->interface, alt->altsetting, 0, NULL);
+        return rpc(node, ALT, alt->interface, alt->altsetting, 0, NULL);
     }
     case USBDEVFS_BULK: {
         const struct usbdevfs_bulktransfer *bulk = arg;
         if (!bulk->data || bulk->len == 0 || bulk->len > 256 * 1024) {
             return reject("out-of-range USB bulk buffer");
         }
-        return rpc(bulk->ep & 0x80 ? BULK_IN : BULK_OUT,
+        return rpc(node, bulk->ep & 0x80 ? BULK_IN : BULK_OUT,
                    bulk->ep, bulk->len, bulk->timeout, bulk->data);
     }
     default:

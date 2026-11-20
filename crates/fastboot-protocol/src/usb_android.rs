@@ -309,6 +309,9 @@ impl std::fmt::Debug for UsbfsFastbootDevice {
 
 impl UsbfsFastbootDevice {
     /// Try to open the first Fastboot USB device found.
+    ///
+    /// Prefer [`Self::open_selected`]: this helper ignores `-s` and
+    /// ambiguity, so it can silently operate on the wrong physical device.
     pub fn open_first() -> Result<Self, UsbAndroidError> {
         let candidates = Self::enumerate()?;
         match candidates.len() {
@@ -317,15 +320,47 @@ impl UsbfsFastbootDevice {
         }
     }
 
-    /// Open by a specific serial number string.
-    pub fn open_by_serial(serial: &str) -> Result<Self, UsbAndroidError> {
+    /// Open the Fastboot device named by `selector`, or the only device when
+    /// no selector is given.
+    ///
+    /// AOSP `open_device()` passes the `-s` value into `usb_open()` as a
+    /// match predicate and accepts the first match. This port is stricter on
+    /// purpose: an explicit selector must match exactly one candidate, and a
+    /// missing selector requires exactly one device — silently picking a
+    /// device could flash the wrong target.
+    pub fn open_selected(selector: Option<&str>) -> Result<Self, UsbAndroidError> {
         let candidates = Self::enumerate()?;
-        for cand in &candidates {
-            if cand.serial.as_deref() == Some(serial) {
-                return cand.clone().open();
-            }
+        let matches: Vec<FastbootDeviceCandidate> = match selector {
+            Some(selector) => candidates
+                .into_iter()
+                .filter(|candidate| candidate.serial.as_deref() == Some(selector))
+                .collect(),
+            None => candidates,
+        };
+        match matches.len() {
+            0 => Err(match selector {
+                Some(selector) => UsbAndroidError::NoMatchingDevice {
+                    selector: selector.to_string(),
+                },
+                None => UsbAndroidError::NoDevice,
+            }),
+            1 => matches.into_iter().next().unwrap().open(),
+            count => Err(UsbAndroidError::AmbiguousDevice {
+                scope: match selector {
+                    Some(selector) => format!("matched '{selector}'"),
+                    None => "found".to_string(),
+                },
+                count,
+            }),
         }
-        Err(UsbAndroidError::NoDevice)
+    }
+
+    /// Open by a specific serial number string.
+    ///
+    /// Strict: a serial held by more than one device is an error, never a
+    /// first-pick.
+    pub fn open_by_serial(serial: &str) -> Result<Self, UsbAndroidError> {
+        Self::open_selected(Some(serial))
     }
 
     /// Open by a specific bus:address tuple.
@@ -413,6 +448,9 @@ impl UsbfsFastbootDevice {
             }
         }
 
+        // Deterministic order (lowest bus/address first) regardless of
+        // read_dir ordering, so selection and `devices` output are stable.
+        candidates.sort_by_key(|c| (c.bus_number, c.address));
         Ok(candidates)
     }
 
@@ -524,13 +562,22 @@ impl UsbfsFastbootDevice {
         self.serial.as_deref()
     }
 
-    /// Construct the existing `Read`/`Write` transport boundary over usbfs.
-    pub fn open_transport() -> Result<super::FastbootUsbTransport<Self>, UsbTransportError> {
-        let dev = Self::open_first().map_err(|e| UsbTransportError::Backend {
-            operation: "open",
-            message: e.to_string(),
-        })?;
+    /// Construct the existing `Read`/`Write` transport boundary over usbfs
+    /// for the device named by `selector` (strict single match; see
+    /// [`Self::open_selected`]).
+    pub fn open_transport_selected(
+        selector: Option<&str>,
+    ) -> Result<super::FastbootUsbTransport<Self>, UsbTransportError> {
+        let dev = Self::open_selected(selector).map_err(map_open_error)?;
         super::FastbootUsbTransport::new(dev)
+    }
+
+    /// Construct the transport for the only Fastboot device present.
+    ///
+    /// Fails when several devices exist; [`Self::open_first`] remains for
+    /// callers that knowingly want the first match.
+    pub fn open_transport() -> Result<super::FastbootUsbTransport<Self>, UsbTransportError> {
+        Self::open_transport_selected(None)
     }
 }
 
@@ -630,12 +677,28 @@ impl FastbootDeviceCandidate {
 pub enum UsbAndroidError {
     #[error("USB Fastboot device not found")]
     NoDevice,
+    #[error("no Fastboot USB device matched '{selector}'")]
+    NoMatchingDevice { selector: String },
+    #[error("more than one Fastboot USB device {scope} ({count} candidates); select one with -s")]
+    AmbiguousDevice { scope: String, count: usize },
     #[error("USB permission denied")]
     PermissionDenied,
     #[error("USB descriptor parse error: {0}")]
     Descriptor(#[from] UsbTransportError),
     #[error("USB I/O error: {0}")]
     Io(#[from] io::Error),
+}
+
+fn map_open_error(error: UsbAndroidError) -> UsbTransportError {
+    match error {
+        UsbAndroidError::NoMatchingDevice { selector } => {
+            UsbTransportError::NoMatchingDevice { selector }
+        }
+        other => UsbTransportError::Backend {
+            operation: "open",
+            message: other.to_string(),
+        },
+    }
 }
 
 fn map_io_error(e: io::Error) -> UsbTransportError {

@@ -559,13 +559,29 @@ fn require_terminal_okay(
 
 fn open_transport(
     usb: bool,
+    serial: Option<&str>,
     addr: &str,
     timeout: Duration,
 ) -> Result<FastbootConnection, Box<dyn std::error::Error>> {
     if usb {
         #[cfg(feature = "usb")]
         {
-            return fastboot_protocol::usb_android::UsbfsFastbootDevice::open_transport()
+            // A network serial cannot name a USB device; refusing is safer
+            // than silently ignoring the address half of the flag pair.
+            if let Some(serial) = serial {
+                if serial.starts_with("tcp:") || serial.starts_with("udp:") {
+                    return Err(format!(
+                        "cannot use network serial '{serial}' with the USB transport; \
+                         pass a device serial or drop --usb"
+                    )
+                    .into());
+                }
+            }
+            // AOSP `open_device()` feeds `-s` into `usb_open()` as a match
+            // predicate and takes the first match. This port refuses
+            // unmatched or ambiguous targets instead of picking a device
+            // (see `UsbfsFastbootDevice::open_selected`).
+            return fastboot_protocol::usb_android::UsbfsFastbootDevice::open_transport_selected(serial)
                 .map(FastbootConnection::Usb)
                 .map_err(|error| {
                     format!("failed to open Fastboot USB transport: {error}").into()
@@ -573,7 +589,7 @@ fn open_transport(
         }
         #[cfg(not(feature = "usb"))]
         {
-            let _ = (addr, timeout);
+            let _ = (serial, addr, timeout);
             return Err("USB support is not enabled; rebuild with `--features usb`".into());
         }
     }
@@ -1218,10 +1234,11 @@ fn wait_for_disconnect(transport: FastbootConnection, timeout: Duration) -> bool
 
 fn run_reboot(
     use_usb: bool,
+    serial: Option<&str>,
     addr: &str,
     target: Option<&str>,
 ) -> Result<(), Box<dyn std::error::Error>> {
-    let mut transport = open_transport(use_usb, addr, Duration::from_secs(3))?;
+    let mut transport = open_transport(use_usb, serial, addr, Duration::from_secs(3))?;
     let cmd = fastboot_protocol::reboot(target);
     transport.send_cmd(&cmd)?;
 
@@ -2206,6 +2223,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         stored_network_target().unwrap_or(resolve_target_addr(None, 5554)?)
     };
     let use_usb = cli.usb;
+    // The raw `-s` value: USB selection needs it verbatim (a device serial),
+    // while network transports consume the resolved address instead.
+    let cli_serial = cli.serial.clone();
     let slot_selection = fastboot_protocol::SlotSelection::parse(cli.slot.as_deref())?;
 
     // AOSP-mirror global options, constructed once and threaded through.
@@ -2237,7 +2257,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let Some(command) = cli.command else {
         // AOSP accepts `fastboot --set-active=b` with no subcommand.
         if let Some(value) = cli.set_active.as_deref() {
-            let mut transport = open_transport(use_usb, &addr, Duration::from_secs(3))?;
+            let mut transport = open_transport(use_usb, cli_serial.as_deref(), &addr, Duration::from_secs(3))?;
             apply_set_active(&mut transport, value)?;
             return Ok(());
         }
@@ -2252,7 +2272,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             } else {
                 address
             };
-            open_transport(false, &transport_address, Duration::from_secs(3))?;
+            open_transport(false, None, &transport_address, Duration::from_secs(3))?;
             store_connected_device(&connected_devices_path()?, &target)?;
             println!("connected to {target}");
         }
@@ -2298,7 +2318,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     std::process::exit(1);
                 }
             } else {
-                match open_transport(false, &addr, Duration::from_secs(2)) {
+                match open_transport(false, None, &addr, Duration::from_secs(2)) {
                     Ok(mut transport) => {
                         let mut details = String::new();
                         if long {
@@ -2327,7 +2347,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
         Commands::Getvar { variable } => {
             let started = std::time::Instant::now();
-            let mut transport = match open_transport(use_usb, &addr, Duration::from_secs(3)) {
+            let mut transport = match open_transport(use_usb, cli_serial.as_deref(), &addr, Duration::from_secs(3)) {
                 Ok(t) => t,
                 Err(e) => {
                     eprintln!("Error: {}", e);
@@ -2364,7 +2384,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             if slot.is_empty() {
                 return Err("set_active requires a non-empty SLOT".into());
             }
-            let mut transport = match open_transport(use_usb, &addr, Duration::from_secs(3)) {
+            let mut transport = match open_transport(use_usb, cli_serial.as_deref(), &addr, Duration::from_secs(3)) {
                 Ok(t) => t,
                 Err(e) => {
                     eprintln!("Error: {}", e);
@@ -2390,7 +2410,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 }
             };
 
-            let mut transport = match open_transport(use_usb, &addr, Duration::from_secs(3)) {
+            let mut transport = match open_transport(use_usb, cli_serial.as_deref(), &addr, Duration::from_secs(3)) {
                 Ok(t) => t,
                 Err(e) => {
                     eprintln!("Error: {}", e);
@@ -2418,7 +2438,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 }
             };
 
-            let mut transport = match open_transport(use_usb, &addr, Duration::from_secs(3)) {
+            let mut transport = match open_transport(use_usb, cli_serial.as_deref(), &addr, Duration::from_secs(3)) {
                 Ok(t) => t,
                 Err(e) => {
                     eprintln!("Error: {}", e);
@@ -2433,7 +2453,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
         Commands::Erase { partition } => {
             let started = std::time::Instant::now();
-            let mut transport = match open_transport(use_usb, &addr, Duration::from_secs(3)) {
+            let mut transport = match open_transport(use_usb, cli_serial.as_deref(), &addr, Duration::from_secs(3)) {
                 Ok(t) => t,
                 Err(e) => {
                     eprintln!("Error: {}", e);
@@ -2460,12 +2480,18 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             }
             print_finished(started);
         }
-        Commands::Reboot { target } => run_reboot(use_usb, &addr, target.as_deref())?,
-        Commands::RebootBootloader => run_reboot(use_usb, &addr, Some("bootloader"))?,
-        Commands::RebootRecovery => run_reboot(use_usb, &addr, Some("recovery"))?,
-        Commands::RebootFastboot => run_reboot(use_usb, &addr, Some("fastboot"))?,
+        Commands::Reboot { target } => run_reboot(use_usb, cli_serial.as_deref(), &addr, target.as_deref())?,
+        Commands::RebootBootloader => {
+            run_reboot(use_usb, cli_serial.as_deref(), &addr, Some("bootloader"))?
+        }
+        Commands::RebootRecovery => {
+            run_reboot(use_usb, cli_serial.as_deref(), &addr, Some("recovery"))?
+        }
+        Commands::RebootFastboot => {
+            run_reboot(use_usb, cli_serial.as_deref(), &addr, Some("fastboot"))?
+        }
         Commands::Oem { command } => {
-            let mut transport = match open_transport(use_usb, &addr, Duration::from_secs(3)) {
+            let mut transport = match open_transport(use_usb, cli_serial.as_deref(), &addr, Duration::from_secs(3)) {
                 Ok(t) => t,
                 Err(e) => {
                     eprintln!("Error: {}", e);
@@ -2478,7 +2504,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             println!("[fastboot-rs] OEM response: {:?}", resp);
         }
         Commands::CreateLogicalPartition { partition, size } => {
-            let mut transport = match open_transport(use_usb, &addr, Duration::from_secs(3)) {
+            let mut transport = match open_transport(use_usb, cli_serial.as_deref(), &addr, Duration::from_secs(3)) {
                 Ok(t) => t,
                 Err(e) => {
                     eprintln!("Error: {}", e);
@@ -2492,7 +2518,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             println!("[fastboot-rs] Create logical partition response: {:?}", resp);
         }
         Commands::DeleteLogicalPartition { partition } => {
-            let mut transport = match open_transport(use_usb, &addr, Duration::from_secs(3)) {
+            let mut transport = match open_transport(use_usb, cli_serial.as_deref(), &addr, Duration::from_secs(3)) {
                 Ok(t) => t,
                 Err(e) => {
                     eprintln!("Error: {}", e);
@@ -2506,7 +2532,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             println!("[fastboot-rs] Delete logical partition response: {:?}", resp);
         }
         Commands::ResizeLogicalPartition { partition, size } => {
-            let mut transport = match open_transport(use_usb, &addr, Duration::from_secs(3)) {
+            let mut transport = match open_transport(use_usb, cli_serial.as_deref(), &addr, Duration::from_secs(3)) {
                 Ok(t) => t,
                 Err(e) => {
                     eprintln!("Error: {}", e);
@@ -2520,7 +2546,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             println!("[fastboot-rs] Resize logical partition response: {:?}", resp);
         }
         Commands::Boot { kernel, ramdisk, second } => {
-            let mut transport = match open_transport(use_usb, &addr, Duration::from_secs(3)) {
+            let mut transport = match open_transport(use_usb, cli_serial.as_deref(), &addr, Duration::from_secs(3)) {
                 Ok(t) => t,
                 Err(e) => {
                     eprintln!("[fastboot-rs] 错误: {}", e);
@@ -2658,7 +2684,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             };
 
 
-            let mut transport = match open_transport(use_usb, &addr, Duration::from_secs(3)) {
+            let mut transport = match open_transport(use_usb, cli_serial.as_deref(), &addr, Duration::from_secs(3)) {
                 Ok(t) => t,
                 Err(e) => {
                     eprintln!("[fastboot-rs] 错误: {}", e);
@@ -2699,7 +2725,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             }
         }
         Commands::Fetch { partition, out_file, offset, size } => {
-            let mut transport = match open_transport(use_usb, &addr, Duration::from_secs(3)) {
+            let mut transport = match open_transport(use_usb, cli_serial.as_deref(), &addr, Duration::from_secs(3)) {
                 Ok(t) => t,
                 Err(e) => {
                     eprintln!("Error: {}", e);
@@ -2720,7 +2746,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             );
         }
         Commands::Continue => {
-            let mut transport = match open_transport(use_usb, &addr, Duration::from_secs(3)) {
+            let mut transport = match open_transport(use_usb, cli_serial.as_deref(), &addr, Duration::from_secs(3)) {
                 Ok(t) => t,
                 Err(e) => {
                     eprintln!("Error: {}", e);
@@ -2751,7 +2777,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 )
                 .into());
             }
-            let mut transport = open_transport(use_usb, &addr, Duration::from_secs(3))?;
+            let mut transport = open_transport(use_usb, cli_serial.as_deref(), &addr, Duration::from_secs(3))?;
             transport.send_cmd(&fastboot_protocol::download(256))?;
             match transport.recv_response()? {
                 fastboot_protocol::FastbootResponse::Data(size) if size == 256 => {}
@@ -2775,7 +2801,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             }
         }
         Commands::SnapshotUpdate { action } => {
-            let mut transport = match open_transport(use_usb, &addr, Duration::from_secs(3)) {
+            let mut transport = match open_transport(use_usb, cli_serial.as_deref(), &addr, Duration::from_secs(3)) {
                 Ok(t) => t,
                 Err(e) => {
                     eprintln!("Error: {}", e);
@@ -2794,7 +2820,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
         Commands::Format { partition, partition_type } => {
             let wire_partition = slot_selection.partition_name(&partition)?;
-            let mut transport = match open_transport(use_usb, &addr, Duration::from_secs(3)) {
+            let mut transport = match open_transport(use_usb, cli_serial.as_deref(), &addr, Duration::from_secs(3)) {
                 Ok(t) => t,
                 Err(e) => {
                     eprintln!("Error: {}", e);
@@ -2821,7 +2847,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             }
         }
         Commands::GetStaged { out_file } => {
-            let mut transport = match open_transport(use_usb, &addr, Duration::from_secs(3)) {
+            let mut transport = match open_transport(use_usb, cli_serial.as_deref(), &addr, Duration::from_secs(3)) {
                 Ok(t) => t,
                 Err(e) => {
                     eprintln!("Error: {}", e);
@@ -2914,7 +2940,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 }
             };
 
-            let mut transport = match open_transport(use_usb, &addr, Duration::from_secs(3)) {
+            let mut transport = match open_transport(use_usb, cli_serial.as_deref(), &addr, Duration::from_secs(3)) {
                 Ok(t) => t,
                 Err(e) => {
                     eprintln!("[fastboot-rs] 错误: {}", e);
@@ -3019,7 +3045,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             }
         }
         Commands::Shutdown => {
-            let mut transport = match open_transport(use_usb, &addr, Duration::from_secs(3)) {
+            let mut transport = match open_transport(use_usb, cli_serial.as_deref(), &addr, Duration::from_secs(3)) {
                 Ok(t) => t,
                 Err(e) => {
                     eprintln!("Error: {}", e);
@@ -3059,7 +3085,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             }
         }
         Commands::Flashing { action } => {
-            let mut transport = match open_transport(use_usb, &addr, Duration::from_secs(3)) {
+            let mut transport = match open_transport(use_usb, cli_serial.as_deref(), &addr, Duration::from_secs(3)) {
                 Ok(t) => t,
                 Err(e) => {
                     eprintln!("Error: {}", e);
@@ -3083,7 +3109,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             }
         }
         Commands::Update { zip_file } => {
-            let mut transport = match open_transport(use_usb, &addr, Duration::from_secs(3)) {
+            let mut transport = match open_transport(use_usb, cli_serial.as_deref(), &addr, Duration::from_secs(3)) {
                 Ok(t) => t,
                 Err(e) => {
                     eprintln!("[fastboot-rs] 错误: {e}");
@@ -3094,7 +3120,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             do_update(&mut transport, &zip_file, &gopts)?;
         }
         Commands::Gsi { action } => {
-            let mut transport = match open_transport(use_usb, &addr, Duration::from_secs(3)) {
+            let mut transport = match open_transport(use_usb, cli_serial.as_deref(), &addr, Duration::from_secs(3)) {
                 Ok(t) => t,
                 Err(e) => {
                     eprintln!("Error: {e}");
@@ -3217,7 +3243,7 @@ mod tests {
     #[test]
     #[cfg(not(feature = "usb"))]
     fn usb_mode_reports_feature_requirement_without_touching_tcp() {
-        let error = match open_transport(true, "127.0.0.1:5554", Duration::from_secs(1)) {
+        let error = match open_transport(true, None, "127.0.0.1:5554", Duration::from_secs(1)) {
             Ok(_) => panic!("USB mode must fail clearly when the optional feature is disabled"),
             Err(error) => error.to_string(),
         };
