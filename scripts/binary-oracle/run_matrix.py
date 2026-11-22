@@ -5,6 +5,7 @@ as one JSON record per case.
 
 usage: run_matrix.py <client-binary> <out.json> [case ...]
 """
+import hashlib
 import json
 import os
 import shutil
@@ -140,18 +141,25 @@ def run_case(binary, name, argv, stdin, needs_server):
         log = os.path.join(case_dir, "server.jsonl")
         wire = []
         if os.path.exists(log):
-            with open(log) as f:
-                for line in f:
+            with open(log, encoding="utf-8") as f:
+                for index, line in enumerate(f, start=1):
                     try:
                         wire.append(json.loads(line))
                     except json.JSONDecodeError:
-                        pass
+                        rec.setdefault("trace_error", f"malformed server trace line {index}")
         rec["wire"] = wire
-        # local artifacts
+        # Keep the text preview for diagnostics, but compare the whole file.
         rec["keyfile_exists"] = os.path.exists(keyfile)
         rec["pulled_exists"] = os.path.exists(dst)
         if rec["pulled_exists"]:
-            rec["pulled_bytes"] = open(dst, "rb").read().decode("utf-8", "replace")[:80]
+            digest = hashlib.sha256()
+            with open(dst, "rb") as f:
+                sample = f.read(80)
+                digest.update(sample)
+                for chunk in iter(lambda: f.read(65536), b""):
+                    digest.update(chunk)
+            rec["pulled_bytes"] = sample.decode("utf-8", "replace")
+            rec["pulled_sha256"] = digest.hexdigest()
     return rec
 
 

@@ -23,6 +23,7 @@ DEVICES = "emulator-5554\tdevice\n"
 DEVICES_L = "emulator-5554\tdevice product:sdk model:emu device:emu transport_id:1\n"
 VERSION = "0029"
 SERIAL = "emulator-5554"
+PULL_PAYLOAD = b"data"
 
 KEEP = "keep"
 CLOSE = "close"
@@ -300,7 +301,7 @@ class FakeServer:
                     self.send(c, cid, b"OKAY")
                     continue
                 elif name == b"RECV":
-                    self.send(c, cid, b"DATA" + struct.pack("<I", 4) + b"data")
+                    self.send(c, cid, b"DATA" + struct.pack("<I", len(PULL_PAYLOAD)) + PULL_PAYLOAD)
                     self.send(c, cid, b"DONE" + struct.pack("<I", 0))
                 elif name == b"QUIT":
                     return

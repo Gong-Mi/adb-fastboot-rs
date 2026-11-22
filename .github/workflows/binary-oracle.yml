@@ -38,6 +38,10 @@ jobs:
             scripts/binary-oracle/examples/*.py
           echo "py_compile OK"
 
+      - name: Check ADB oracle gate failure propagation
+        timeout-minutes: 1
+        run: python3 -B scripts/binary-oracle/test_diff_report.py -v
+
       # 4.2 in the README: fake device + python client, no C/Rust binary needed.
       - name: Run README example and assert PASS
         timeout-minutes: 1

@@ -279,9 +279,11 @@ s2c 24 00000000000000104f4b415966616b655f70726f6475...
 ```bash
 # 1) 语法
 python3 -m py_compile scripts/binary-oracle/*.py scripts/binary-oracle/examples/*.py
-# 2) README 4.2 的例子（假设备 + python 客户端，不需要 C/Rust 二进制）
+# 2) ADB 严格比较器的正负控，含纯 Python 回环采集（不启动系统 adb）
+python3 -B scripts/binary-oracle/test_diff_report.py -v
+# 3) README 4.2 的例子（假设备 + python 客户端，不需要 C/Rust 二进制）
 python3 scripts/binary-oracle/examples/fastboot_one_case.py
-# 3) 断言输出含 PASS: —— 例子只在设备侧字节校验通过后才打印这行
+# 4) 断言输出含 PASS: —— 例子只在设备侧字节校验通过后才打印这行
 ```
 
 约束（有意为之）：
@@ -291,8 +293,25 @@ python3 scripts/binary-oracle/examples/fastboot_one_case.py
 - **不碰产品代码**，不编译任何 crate，不需要 Rust 工具链或系统依赖。
 - 时间上限：作业 `timeout-minutes: 5`，每个实际步骤 `timeout 60` 秒
   （本地实测整条例子 ~0.2s）。
-- 只有"编译都能过但示例已经跑不通"这类夹具腐化会红；矩阵/录包路径仍然不在 CI
-  里（见 §6），因为它们需要外部输入。
+- 比较器、回环采集或示例的回归会红；真实 C/Rust 矩阵与录包路径仍不在 CI 里。
+
+### 4.6 ADB 对拍记录验收（显式 opt-in）
+
+不带 `--expect` 时 `diff_report.py` 仍是诊断报告，差异不会改变退出码。需要验收时，
+先用已固定身份的两个客户端在隔离回环环境里分别采集具名场景；不要从结果交集反推用例清单：
+
+```bash
+python3 -B scripts/binary-oracle/diff_report.py c.json rust.json report.md \
+    --expect devices=0 --expect pull=0
+```
+
+`--expect` 要求两侧各有且仅有指定用例，并核对参数、预期退出码、服务器用例的非空
+请求记录、两侧的记录字节与输出文本。成功的 `pull` 还要求整文件 SHA-256 与夹具
+载荷匹配（旧报告的 80 字节预览不能代替它，需重新采集）。严格模式不归一化
+设备身份、服务串、文件 mode 或任意十六进制输出；已知架构差异先走诊断路径。
+
+退出码：`0` = 指定记录通过，`1` = 记录完整但存在差异，`2` = 输入或证据不合格。
+这个入口只验收记录，不会自行启动 C/Rust 客户端，也不认证当前系统的设备、USB 或真实 adbd。
 
 ---
 
@@ -322,9 +341,9 @@ python3 scripts/binary-oracle/examples/fastboot_one_case.py
 
 ## 6. 未做项
 
-- 只有**冒烟级** CI 覆盖（§4.5：`py_compile` + `fastboot_one_case.py`，独立 workflow、
-  非阻塞）。**矩阵与录包路径不在 CI 里**：它们需要一个可执行的客户端二进制或真实
-  录包作为输入，仓库内没有。
+- 只有**冒烟级** CI 覆盖（§4.5：语法、ADB 门禁自检、fastboot 假设备示例；独立
+  workflow、非阻塞）。**真实 C/Rust 矩阵与录包路径不在 CI 里**：它们需要固定版本的
+  外部客户端和隔离环境，或真实录包。
 - `variants.py` 里只有 `aosp-adb-35`、`aosp-fastboot-35` 两个可驱动变体；
   `huawei-hadb` 是空壳占位，等真实录包。
 - 没有 adb 的"半包/超时"故障注入（fastboot 侧已有一部分）。
