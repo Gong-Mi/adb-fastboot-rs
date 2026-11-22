@@ -73,10 +73,11 @@ python3 scripts/binary-oracle/run_fb_matrix.py /path/to/fastboot-rs  out/r.json
 python3 scripts/binary-oracle/diff_fb.py out/c.json out/r.json out/diff.md
 ```
 
-`run_fb_matrix.py` 为每个用例：挑空闲端口 → 起 `fakefastbootd.py` → 用
-`-s tcp:127.0.0.1:PORT` 驱动被测二进制 → 收 CLI 结果 + 设备侧命令序列 +
-设备侧最终分区状态。adb 侧同理（`run_matrix.py` + `server.py`，
-`ANDROID_ADB_SERVER_PORT` 指过去，`HOME` 隔离）。
+`run_fb_matrix.py` 为每个设备用例启动独占的回环假设备，由监听端绑定
+临时端口，始终给客户端传入 `-s tcp:127.0.0.1:PORT`。假设备完成并退出后才读取
+FB01 双向记录、设备命令和分区状态；采集失败标为 `trace_error`。不要用该矩阵执行
+`devices`：C 客户端的设备列表会扫描实际 USB，此用例不在清单中。adb 侧同理
+（`run_matrix.py` + `server.py`，`ANDROID_ADB_SERVER_PORT` 指过去，`HOME` 隔离）。
 
 **oracle 只认"独立实现"**。拿 Rust 实现去跑两次再比对是自证，不在本夹具的
 主张范围内；`examples/fake_fastboot_client.py` 只用于验证夹具自身，README 与
@@ -311,8 +312,9 @@ s2c 24 00000000000000104f4b415966616b655f70726f6475...
 ```bash
 # 1) 语法
 python3 -m py_compile scripts/binary-oracle/*.py scripts/binary-oracle/examples/*.py
-# 2) ADB 严格比较器的正负控，含纯 Python 回环采集（不启动系统 adb）
+# 2) ADB/Fastboot 严格比较器正负控，含纯 Python 采集（不用 C/Rust 二进制）
 python3 -B scripts/binary-oracle/test_diff_report.py -v
+python3 -B scripts/binary-oracle/test_diff_fb.py -v
 # 3) README 4.2 的例子（假设备 + python 客户端，不需要 C/Rust 二进制）
 python3 scripts/binary-oracle/examples/fastboot_one_case.py
 # 4) 断言输出含 PASS: —— 例子只在设备侧字节校验通过后才打印这行
@@ -344,6 +346,32 @@ python3 -B scripts/binary-oracle/diff_report.py c.json rust.json report.md \
 
 退出码：`0` = 指定记录通过，`1` = 记录完整但存在差异，`2` = 输入或证据不合格。
 这个入口只验收记录，不会自行启动 C/Rust 客户端，也不认证当前系统的设备、USB 或真实 adbd。
+
+### 4.7 Fastboot 对拍记录验收（显式 opt-in）
+
+用两个已确认身份的客户端和同一份独立用例清单，分别采集回环记录。例如：
+
+```bash
+W=$(mktemp -d)
+export BINARY_ORACLE_WORK="$W/cases"
+python3 -B scripts/binary-oracle/run_fb_matrix.py "$C_FASTBOOT" "$W/c.json" \
+    getvar-version getvar-unknown continue flashing-get-unlock-ability
+python3 -B scripts/binary-oracle/run_fb_matrix.py "$RUST_FASTBOOT" "$W/r.json" \
+    getvar-version getvar-unknown continue flashing-get-unlock-ability
+python3 -B scripts/binary-oracle/diff_fb.py "$W/c.json" "$W/r.json" "$W/diff.md" \
+    --expect getvar-version=0 --expect getvar-unknown=0 \
+    --expect continue=0 --expect flashing-get-unlock-ability=0
+```
+
+严格模式要求两边各有且仅有具名用例、真实退出码、预期参数、完整连接/终态记录、
+分区状态和成功 `fetch-boot-out` 的整文件 SHA-256（对照夹具原始镜像）。比较 FB01 消息
+记录、写入事件、最终状态与 stdout/stderr；文本只遮蔽 Fastboot 的耗时字段，不遮蔽
+分区/slot、长度、哈希或错误。`getvar-unknown` 预期在设备端收到 `FAIL`，但 CLI 仍退出
+0，这是 AOSP 的约定。退出码 `0` = 匹配，`1` = 记录完整但不匹配，`2` = 用例或证据
+不合格。已知仅输出不同的场景也会返回 `1`；`fetch-boot-out` 的文件相等不代表输出相等。
+
+旧报告可用无 `--expect` 的诊断模式查看，必须重新采集才能用严格模式。采集脚本的
+退出 `0` 只表示写出了记录；不把夹具自检当成 C/Rust 对拍，也不把回环当成设备验证。
 
 ---
 

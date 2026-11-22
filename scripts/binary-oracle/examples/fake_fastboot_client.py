@@ -95,8 +95,18 @@ def main():
             codec.write_msg(("erase:" + rest[0]).encode())
             expect_okay(codec, cmd)
         elif cmd == "fetch":
-            codec.write_msg(("fetch:" + ":".join(rest)).encode())
+            part, out = rest
+            codec.write_msg(("fetch:" + part).encode())
+            reply = codec.read_msg() or b""
+            if len(reply) != 12 or not reply.startswith(b"DATA"):
+                sys.exit(f"fake fetch did not receive DATA: {reply!r}")
+            size = int(reply[4:], 16)
+            data = codec.read_msg()
+            if data is None or len(data) != size:
+                sys.exit("fake fetch did not receive its full data frame")
             expect_okay(codec, cmd)
+            with open(out, "xb") as file:
+                file.write(data)
         else:
             codec.write_msg(cmd.encode())
             expect_okay(codec, cmd)

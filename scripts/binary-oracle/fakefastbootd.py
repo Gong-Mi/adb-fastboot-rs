@@ -11,7 +11,8 @@ Wire format (AOSP `system/core/fastboot/tcp.cpp`):
 The device keeps a partition table in memory so a run can be verified by
 reading back bytes, not by trusting the client's own "OKAY".
 
-usage: fakefastbootd.py <port> <logdir> [scenario_json]
+usage: fakefastbootd.py <port> <logdir> [scenario_json] [--once]
+Pass port 0 to let the kernel allocate an ephemeral loopback port.
 """
 import hashlib
 import json
@@ -117,6 +118,9 @@ class Device:
             self.record({"actor": "cmd", "text": cmd.replace("\x00", "\\0"), "len": len(msg),
                          "hex": msg[:48].hex()})
             self.handle(cmd)
+            # Reboot is acknowledged before the emulated link disappears.
+            if cmd.startswith("reboot"):
+                return
 
     def resolve(self, part):
         if part in self.parts:
@@ -233,7 +237,15 @@ class Device:
             self.record({"actor": "reboot", "cmd": cmd})
             self.send_msg("OKAY")
             return
-        if cmd.startswith("oem"):
+        if cmd == "continue" or cmd.startswith("oem "):
+            self.send_msg("OKAY")
+            return
+        if cmd == "flashing get_unlock_ability":
+            self.send_msg("INFOget_unlock_ability: 1")
+            self.send_msg("OKAY")
+            return
+        if cmd in ("snapshot-update:", "gsi:status"):
+            self.send_msg("INFOmock status")
             self.send_msg("OKAY")
             return
         self.send_msg("FAILunknown command " + cmd)
@@ -260,26 +272,31 @@ def main():
     port = int(sys.argv[1])
     logdir = sys.argv[2]
     scenario = json.loads(sys.argv[3]) if len(sys.argv) > 3 else {}
+    once = sys.argv[4:] == ["--once"]
     os.makedirs(logdir, exist_ok=True)
-    s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-    s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-    s.bind(("127.0.0.1", port))
-    s.listen(4)
-    with open(os.path.join(logdir, "ready"), "w") as f:
-        f.write(str(port))
-    while True:
-        conn, _ = s.accept()
-        dev = Device(conn, logdir, scenario)
-        try:
-            dev.run()
-        except (ConnectionResetError, BrokenPipeError, OSError):
-            pass
-        finally:
-            dev.dump()
-            try:
-                conn.close()
-            except OSError:
-                pass
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as listener:
+        listener.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        listener.bind(("127.0.0.1", port))
+        listener.listen(4)
+        ready = os.path.join(logdir, "ready")
+        with open(ready + ".tmp", "w", encoding="ascii") as file:
+            file.write(str(listener.getsockname()[1]))
+        os.replace(ready + ".tmp", ready)
+        while True:
+            conn, _ = listener.accept()
+            with conn:
+                dev = Device(conn, logdir, scenario)
+                try:
+                    dev.run()
+                except OSError:
+                    if once:
+                        raise
+                finally:
+                    dev.dump()
+                    dev.log.close()
+                    dev.codec.t.f.close()
+            if once:
+                return
 
 
 if __name__ == "__main__":
