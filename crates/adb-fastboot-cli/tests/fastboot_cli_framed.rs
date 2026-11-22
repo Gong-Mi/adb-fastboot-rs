@@ -171,6 +171,93 @@ fn run_cli_stream(args: &[&str], script: impl FnOnce(TcpStream) + Send + 'static
     output
 }
 
+#[test]
+fn control_commands_require_okay_and_do_not_treat_data_as_success() {
+    let cases: &[(&[&str], &[u8])] = &[
+        (&["continue"], b"continue"),
+        (&["format", "userdata"], b"format:userdata"), // legacy vendor extension
+        (&["flashing", "get_unlock_ability"], b"flashing get_unlock_ability"),
+        (&["snapshot-update"], b"snapshot-update:"),
+        (&["snapshot-update", "merge"], b"snapshot-update:merge"),
+        (&["snapshot-update", "cancel"], b"snapshot-update:cancel"),
+        (&["gsi", "status"], b"gsi:status"),
+    ];
+    // Collect every result before assertions so one broken path cannot mask another.
+    let outcomes = cases.iter().map(|&(args, wire)| {
+        let okay = run_cli(args, move |mut peer| {
+            peer.expect(wire);
+            peer.send(&[b"INFOworking", b"OKAYfinished"]);
+            peer.expect_closed();
+        });
+        let rejected = run_cli(args, move |mut peer| {
+            peer.expect(wire);
+            peer.send(&[b"INFOworking", b"FAILrefused"]);
+            peer.expect_closed();
+        });
+        let data = run_cli(args, move |mut peer| {
+            peer.expect(wire);
+            peer.send(&[b"INFOworking", b"DATA00000001"]);
+            peer.expect_closed();
+        });
+        (args, okay, rejected, data)
+    }).collect::<Vec<_>>();
+    for (args, okay, rejected, data) in outcomes {
+        assert!(okay.status.success(), "{args:?}: {okay:?}");
+        assert_eq!(rejected.status.code(), Some(1), "{args:?}: {rejected:?}");
+        assert!(String::from_utf8_lossy(&rejected.stderr).contains("refused"));
+        assert_eq!(data.status.code(), Some(1), "{args:?}: {data:?}");
+        assert!(String::from_utf8_lossy(&data.stderr).contains("Data(1)"), "{args:?}: {data:?}");
+    }
+}
+
+#[test]
+fn flashing_uses_aosp_space_delimiter_for_each_action() {
+    for (action, wire) in [
+        ("lock", &b"flashing lock"[..]),
+        ("unlock", &b"flashing unlock"[..]),
+        ("lock_critical", &b"flashing lock_critical"[..]),
+        ("unlock_critical", &b"flashing unlock_critical"[..]),
+        ("get_unlock_ability", &b"flashing get_unlock_ability"[..]),
+    ] {
+        let output = run_cli(&["flashing", action], move |mut peer| {
+            peer.expect(wire);
+            peer.send(&[b"INFOsupported", b"OKAYconfirmed"]);
+            peer.expect_closed();
+        });
+        assert!(output.status.success(), "{action}: {output:?}");
+    }
+}
+
+#[test]
+fn getvar_remote_fail_retains_aosp_exit_but_unexpected_data_fails() {
+    let remote = run_cli(&["getvar", "does-not-exist"], |mut peer| {
+        peer.expect(b"getvar:does-not-exist");
+        peer.send(&[b"FAILno such variable"]);
+        peer.expect_closed();
+    });
+    assert!(remote.status.success(), "{remote:?}");
+    assert!(String::from_utf8_lossy(&remote.stderr).contains("no such variable"));
+    let data = run_cli(&["getvar", "version"], |mut peer| {
+        peer.expect(b"getvar:version");
+        peer.send(&[b"DATA00000001"]);
+        peer.expect_closed();
+    });
+    assert_eq!(data.status.code(), Some(1), "{data:?}");
+    assert!(String::from_utf8_lossy(&data.stderr).contains("Data(1)"), "{data:?}");
+}
+
+#[test]
+fn shutdown_unexpected_data_is_not_confirmed_by_disconnect() {
+    let output = run_cli(&["shutdown"], |mut peer| {
+        peer.expect(b"reboot-shutdown");
+        peer.send(&[b"DATA00000001"]);
+        // A disconnect after a nonterminal reply cannot confirm shutdown.
+    });
+    assert_eq!(output.status.code(), Some(1), "{output:?}");
+    assert!(String::from_utf8_lossy(&output.stderr).contains("Data(1)"), "{output:?}");
+    assert!(!String::from_utf8_lossy(&output.stdout).contains("confirmed"), "{output:?}");
+}
+
 fn expect_handshake(stream: &mut TcpStream) {
     let mut handshake = [0u8; 4];
     stream.read_exact(&mut handshake).unwrap();

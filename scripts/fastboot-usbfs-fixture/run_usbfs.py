@@ -88,7 +88,7 @@ DEVICE_SPECS = {
 SINGLE_DEVICE_CASES = (
     "getvar-short", "getvar-eof", "flash-short", "flash-reject", "select-missing",
     "select-network-conflict", *OUT_ERRORS, "flash-status-timeout", "flash-large",
-    *CLAIM_ERRORS, "alt-failure", "probe-disconnected", "probe-unsupported",
+    *CLAIM_ERRORS, "alt-failure", "probe-disconnected", "probe-unsupported", "probe-data",
 )
 CANDIDATE_CASES = ("candidate-stable", "candidate-gone", "candidate-replaced",
                    "candidate-serial-changed", "candidate-descriptor-changed")
@@ -353,9 +353,13 @@ class Device:
                     value = f"0x{len(self.initial_a):x}".encode("ascii")
                 self.pending.append(b"" if self.case == "getvar-eof" else b"OKAY" + value)
             elif data == TYPE_QUERY and self.case.startswith("probe-"):
-                reply = -errno.ENODEV if self.case == "probe-disconnected" else b"FAILunsupported"
+                reply = {
+                    "probe-disconnected": -errno.ENODEV,
+                    "probe-unsupported": b"FAILunsupported",
+                    "probe-data": b"DATA00000001",
+                }[self.case]
                 self.pending.append(reply)
-            elif data == ERASE and self.case == "probe-unsupported":
+            elif data == ERASE and self.case in ("probe-unsupported", "probe-data"):
                 self.boot_a = bytes(len(self.initial_a))
                 self.pending.append(b"OKAY")
             elif data == self.download_cmd and not self.downloaded:
@@ -427,6 +431,12 @@ def check_case(case, devices, rc, stdout, stderr):
                     "USB ioctl attempted after the metadata query reported disconnect")
             require(rc == 1 and f"(os error {errno.ENODEV})".encode() in stderr and device.untouched(),
                     f"disconnected session did not stop cleanly: rc={rc}, stderr={stderr[:240]!r}")
+        elif case == "probe-data":
+            require(statuses[2]["in_hex"] == b"DATA00000001".hex(), "optional DATA was not consumed")
+            require(device.events[-1] is statuses[2] and device.commands == expected and device.untouched(),
+                    "unexpected DATA allowed further USB I/O or an erase")
+            require(rc == 1 and b"Data(1)" in stderr and TYPE_QUERY in stderr,
+                    f"wrong optional DATA diagnostic: rc={rc}, stderr={stderr[:240]!r}")
         else:
             require(statuses[2]["in_hex"] == b"FAILunsupported".hex(), "optional FAIL was not consumed")
             require(rc == 0 and device.commands == [*expected, ERASE.decode()],

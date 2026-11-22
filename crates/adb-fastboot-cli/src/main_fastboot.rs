@@ -388,7 +388,7 @@ enum Commands {
         #[arg(long, value_parser = parse_u64)]
         size: Option<u64>,
     },
-    /// Continue booting after flash operations (re-send to device)
+    /// Tell the bootloader to resume booting.
     Continue,
     /// Install a 256-byte bootloader signature.
     Signature {
@@ -401,7 +401,7 @@ enum Commands {
     },
     /// Shut down the device (sends reboot-shutdown)
     Shutdown,
-    /// Format a partition (sends format:<partition> or format:<partition_type>:<partition>)
+    /// Send a vendor format command; not AOSP host-side filesystem generation.
     Format {
         partition: String,
         #[arg(long)]
@@ -420,7 +420,7 @@ enum Commands {
         #[arg(required = true)]
         file: Option<String>,
     },
-    /// Send flashing command to bootloader (e.g. lock, unlock, close, lock_critical, unlock_critical)
+    /// Send the selected flashing action to the bootloader.
     Flashing {
         #[arg(value_parser = ["unlock", "lock", "unlock_critical", "lock_critical", "get_unlock_ability"])]
         action: String,
@@ -711,15 +711,7 @@ fn download_and_boot_payload<T: FastbootTransport>(
     }
 
     // 获取 max-download-size
-    let max_download_size = match transport.send_cmd("getvar:max-download-size") {
-        Ok(_) => match transport.recv_response() {
-            Ok(fastboot_protocol::FastbootResponse::Okay(val)) => {
-                parse_max_download_size(&val)
-            }
-            _ => None,
-        },
-        _ => None,
-    };
+    let max_download_size = query_max_download_size(transport)?;
     if let Some(limit) = max_download_size {
         println!(
             "[fastboot-rs] Bootloader max-download-size: {} bytes ({:#x})",
@@ -808,15 +800,7 @@ fn download_and_flash_payload<T: FastbootTransport>(
     }
 
     // 获取 max-download-size
-    let max_download_size = match transport.send_cmd("getvar:max-download-size") {
-        Ok(_) => match transport.recv_response() {
-            Ok(fastboot_protocol::FastbootResponse::Okay(val)) => {
-                parse_max_download_size(&val)
-            }
-            _ => None,
-        },
-        _ => None,
-    };
+    let max_download_size = query_max_download_size(transport)?;
     if let Some(limit) = max_download_size {
         println!(
             "[fastboot-rs] Bootloader max-download-size: {} bytes ({:#x})",
@@ -939,29 +923,36 @@ fn getvar_value(
     }
 }
 
-/// Query a `getvar` and return `Ok(None)` for a terminal FAIL instead of an error.
-///
-/// AOSP `do_for_partition` (fastboot.cpp:1377) treats "has-slot is not
-/// supported" as `no`, not as a fatal error, so this keeps that distinction.
+/// Only a terminal FAIL means an optional variable is unavailable. DATA or
+/// a transport/protocol error leaves no safe basis for another command on
+/// this connection (in particular, do not guess an unsuffixed partition).
 fn try_getvar_value<T: FastbootTransport>(
     transport: &mut T,
     variable: &str,
-) -> Option<String> {
-    if transport.send_cmd(&fastboot_protocol::getvar(variable)).is_err() {
-        return None;
+) -> Result<Option<String>, Box<dyn std::error::Error>> {
+    let command = fastboot_protocol::getvar(variable);
+    transport.send_cmd(&command).map_err(|error| format!("{command}: {error}"))?;
+    let response = transport.recv_response().map_err(|error| format!("{command}: {error}"))?;
+    match response {
+        fastboot_protocol::FastbootResponse::Okay(value) => Ok(Some(value)),
+        fastboot_protocol::FastbootResponse::Fail(_) => Ok(None),
+        other => Err(format!("{command}: unexpected terminal response: {other:?}").into()),
     }
-    let mut info = Vec::new();
-    match transport.recv_response_with_info(&mut info) {
-        Ok(fastboot_protocol::FastbootResponse::Okay(value)) => Some(value),
-        _ => None,
-    }
+}
+
+fn query_max_download_size<T: FastbootTransport>(
+    transport: &mut T,
+) -> Result<Option<usize>, Box<dyn std::error::Error>> {
+    Ok(try_getvar_value(transport, "max-download-size")?
+        .and_then(|value| parse_max_download_size(&value))
+        .filter(|&limit| limit > 0))
 }
 
 fn require_getvar_value<T: FastbootTransport>(
     transport: &mut T,
     variable: &str,
 ) -> Result<String, Box<dyn std::error::Error>> {
-    match try_getvar_value(transport, variable) {
+    match try_getvar_value(transport, variable)? {
         Some(value) => Ok(value),
         None => Err(format!("getvar:{variable} failed").into()),
     }
@@ -970,8 +961,8 @@ fn require_getvar_value<T: FastbootTransport>(
 /// Resolve the on-device partition name for a slot-aware partition.
 ///
 /// Mirrors AOSP `do_for_partition()`:
-///   * `has-slot:<first token>` is queried for every partition; a device that
-///     does not answer (or does not support slots) yields `no`;
+///   * `has-slot:<first token>` is queried for every partition; terminal FAIL
+///     means there is no slot support. An invalid transaction stops the command;
 ///   * with slots and no explicit `--slot`, `current-slot` is queried and the
 ///     suffix is appended (`boot` -> `boot_a`); a missing current slot is fatal;
 ///   * `--slot X` appends `_X` without a second query;
@@ -992,7 +983,7 @@ fn resolve_wire_partition<T: FastbootTransport>(
         None => (partition, None),
     };
 
-    let has_slot = try_getvar_value(transport, &format!("has-slot:{base}"))
+    let has_slot = try_getvar_value(transport, &format!("has-slot:{base}"))?
         .map(|value| value.trim().to_string())
         .unwrap_or_else(|| "no".to_string());
 
@@ -1326,6 +1317,32 @@ fn status_epilog_failed(detail: &str) -> ! {
 fn die(message: &str) -> ! {
     eprintln!("fastboot: error: {message}");
     std::process::exit(1);
+}
+
+/// Run an AOSP RawCommand that has no data phase. Match the driver action
+/// and INFO/epilog output without treating DATA as a completed operation.
+fn run_control_command(
+    transport: &mut FastbootConnection,
+    command: &str,
+    action: &str,
+) {
+    let started = std::time::Instant::now();
+    let action_started = if action.is_empty() { started } else { status_prolog(action) };
+    if let Err(error) = transport.send_cmd(command) {
+        status_epilog_failed(&format!("write to device failed: {error}"));
+    }
+    let mut info = Vec::new();
+    let response = transport.recv_response_with_info(&mut info);
+    for message in info {
+        eprintln!("{}", format_getvar_all_info_line(&message));
+    }
+    match response {
+        Ok(fastboot_protocol::FastbootResponse::Okay(_)) => status_epilog_okay(action_started),
+        Ok(fastboot_protocol::FastbootResponse::Fail(reason)) => status_epilog_failed(&remote_error(&reason)),
+        Ok(other) => status_epilog_failed(&format!("unexpected terminal response: {other:?}")),
+        Err(error) => status_epilog_failed(&format!("status read failed: {error}")),
+    }
+    print_finished(started);
 }
 
 /// AOSP closes every command with this line (fastboot.cpp:2652).
@@ -1957,12 +1974,9 @@ fn prepare_update_images<T: FastbootTransport>(
         _ => return Err("update --slot=all/other is not supported".into()),
     };
     for image in &mut images {
-        // AOSP do_for_partitions treats an unsupported has-slot variable
-        // (terminal FAIL or transport error) as "no" (fastboot.cpp:1371-1375),
-        // so a non-A/B bootloader still updates with unsuffixed names. A
-        // successful reply must be an unambiguous yes/no; anything else is a
-        // fail-closed ambiguity instead of a guess.
-        let has_slot = try_getvar_value(transport, &format!("has-slot:{}", image.partition))
+        // Keep support for non-A/B bootloaders that return a terminal FAIL
+        // for has-slot. Do not treat framing/transport errors as "no".
+        let has_slot = try_getvar_value(transport, &format!("has-slot:{}", image.partition))?
             .map(|value| value.trim().to_string())
             .unwrap_or_else(|| "no".to_string());
         match has_slot.as_str() {
@@ -2027,13 +2041,8 @@ fn do_update<T: FastbootTransport>(
     // 显示设备信息 (AOSP DumpInfo 风格)
     println!("[fastboot-rs] --------------------------------------------");
     for &var in &["version-bootloader", "version-baseband", "serialno"] {
-        let query = format!("getvar:{var}");
-        if transport.send_cmd(&query).is_ok() {
-            if let Ok(resp) = transport.recv_response() {
-                if let fastboot_protocol::FastbootResponse::Okay(val) = resp {
-                    println!("[fastboot-rs] {var}: {val}");
-                }
-            }
+        if let Some(val) = try_getvar_value(transport, var)? {
+            println!("[fastboot-rs] {var}: {val}");
         }
     }
     println!("[fastboot-rs] --------------------------------------------");
@@ -2043,15 +2052,7 @@ fn do_update<T: FastbootTransport>(
     println!("[fastboot-rs] 设备兼容性检查通过");
 
     // 获取 max-download-size
-    let max_download_size = match transport.send_cmd("getvar:max-download-size") {
-        Ok(_) => match transport.recv_response() {
-            Ok(fastboot_protocol::FastbootResponse::Okay(val)) => {
-                parse_max_download_size(&val)
-            }
-            _ => None,
-        },
-        _ => None,
-    };
+    let max_download_size = query_max_download_size(transport)?;
     if let Some(limit) = max_download_size {
         println!(
             "[fastboot-rs] Bootloader max-download-size: {limit} bytes ({limit:#x})"
@@ -2269,21 +2270,20 @@ fn avb_partition_probe<T: FastbootTransport>(
     transport: &mut T,
     partition: &str,
     image_size: usize,
-) -> Option<u64> {
+) -> Result<Option<u64>, Box<dyn std::error::Error>> {
     if image_size < AVB_FOOTER_SIZE {
-        return None;
+        return Ok(None);
     }
-    let logical = try_getvar_value(transport, &format!("is-logical:{partition}"))
-        .map(|value| value.trim() == "yes")
-        .unwrap_or(false);
+    let logical = try_getvar_value(transport, &format!("is-logical:{partition}"))?
+        .is_some_and(|value| value.trim() == "yes");
     if logical {
-        return None;
+        return Ok(None);
     }
-    Some(
-        try_getvar_value(transport, &format!("partition-size:{partition}"))
+    Ok(Some(
+        try_getvar_value(transport, &format!("partition-size:{partition}"))?
             .and_then(|value| parse_max_download_size(value.trim()))
             .unwrap_or(0) as u64,
-    )
+    ))
 }
 
 /// AOSP `copy_avb_footer()` buffer rewrite.
@@ -2359,7 +2359,7 @@ fn flash_image_file<T: FastbootTransport>(
     // AVB footer pre-flight (AOSP `copy_avb_footer`): probe logical/partition
     // size before downloading; warn when the partition cannot hold the image.
     let mut avb_payload: Option<Vec<u8>> = None;
-    if let Some(partition_size) = avb_partition_probe(transport, wire_partition, file_size) {
+    if let Some(partition_size) = avb_partition_probe(transport, wire_partition, file_size)? {
         if partition_size < file_size as u64 {
             eprintln!(
                 "Warning: skip copying {wire_partition} image avb footer ({wire_partition} partition size: {partition_size}, {wire_partition} image size: {file_size})."
@@ -2369,13 +2369,7 @@ fn flash_image_file<T: FastbootTransport>(
         }
     }
 
-    let max_download_size = match transport.send_cmd("getvar:max-download-size") {
-        Ok(_) => match transport.recv_response() {
-            Ok(fastboot_protocol::FastbootResponse::Okay(val)) => parse_max_download_size(&val),
-            _ => None,
-        },
-        _ => None,
-    };
+    let max_download_size = query_max_download_size(transport)?;
 
     if let Some(limit) = max_download_size {
         println!("[fastboot-rs] Bootloader max-download-size: {} bytes ({:#x})", limit, limit);
@@ -2650,11 +2644,11 @@ fn apply_set_active<T: FastbootTransport>(
     transport: &mut T,
     slot: &str,
 ) -> Result<(), Box<dyn std::error::Error>> {
-    if try_getvar_value(transport, "slot-count").is_none() {
+    if try_getvar_value(transport, "slot-count")?.is_none() {
         return Ok(());
     }
     let target = if slot.is_empty() {
-        match try_getvar_value(transport, "current-slot") {
+        match try_getvar_value(transport, "current-slot")? {
             Some(current) if !current.trim().is_empty() => current.trim().to_string(),
             _ => return Ok(()),
         }
@@ -3018,9 +3012,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 fastboot_protocol::FastbootResponse::Fail(reason) => {
                     eprintln!("{:<50} FAILED (remote: '{}')", format!("getvar:{variable}"), reason);
                 }
-                other => {
-                    eprintln!("{:<50} FAILED ({other:?})", format!("getvar:{variable}"));
-                }
+                other => return Err(format!("{cmd}: unexpected terminal response: {other:?}").into()),
             }
             // AOSP Epilog(): the total time line is printed for every command.
             eprintln!("Finished. Total time: {:.3}s", started.elapsed().as_secs_f64());
@@ -3132,7 +3124,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             // (fastboot.cpp: "Did you mean to fastboot format this %s
             // partition?"; the generator table in fs.cpp is ext4 + f2fs).
             if let Some(partition_type) =
-                try_getvar_value(&mut transport, &format!("partition-type:{wire_partition}"))
+                try_getvar_value(&mut transport, &format!("partition-type:{wire_partition}"))?
             {
                 if matches!(partition_type.trim(), "ext4" | "f2fs") {
                     eprintln!(
@@ -3434,20 +3426,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     std::process::exit(1);
                 }
             };
-            transport.send_cmd("continue")?;
-            let resp = transport.recv_response()?;
-            match &resp {
-                fastboot_protocol::FastbootResponse::Okay(val) => {
-                    println!("[fastboot-rs] Continue OK: {}", val);
-                }
-                fastboot_protocol::FastbootResponse::Fail(reason) => {
-                    eprintln!("[fastboot-rs] Continue FAIL: {}", reason);
-                    std::process::exit(1);
-                }
-                other => {
-                    println!("[fastboot-rs] Continue response: {:?}", other);
-                }
-            }
+            run_control_command(&mut transport, "continue", "Resuming boot");
         }
         Commands::Signature { file } => {
             let signature = read_file_bytes(&file);
@@ -3474,12 +3453,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             }
             transport.send_cmd(&fastboot_protocol::signature())?;
             let response = recv_and_print_info(&mut transport)?;
-            match response {
-                fastboot_protocol::FastbootResponse::Fail(reason) => {
-                    return Err(format!("signature installation failed: {reason}").into());
-                }
-                other => println!("[fastboot-rs] Signature response: {:?}", other),
-            }
+            println!("[fastboot-rs] Signature response: {response:?}");
         }
         Commands::SnapshotUpdate { action } => {
             let mut transport = match open_transport(use_usb, cli_serial.as_deref(), &addr, Duration::from_secs(3)) {
@@ -3490,14 +3464,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 }
             };
             let cmd = fastboot_protocol::snapshot_update(action.as_deref());
-            transport.send_cmd(&cmd)?;
-            let response = recv_and_print_info(&mut transport)?;
-            match response {
-                fastboot_protocol::FastbootResponse::Fail(reason) => {
-                    return Err(format!("{} failed: {}", cmd, reason).into());
-                }
-                other => println!("[fastboot-rs] Snapshot update response: {:?}", other),
-            }
+            let label = format!("Snapshot {}", action.as_deref().unwrap_or_default());
+            run_control_command(&mut transport, &cmd, &label);
         }
         Commands::Format { partition, partition_type } => {
             let wire_partition = slot_selection.partition_name(&partition)?;
@@ -3522,9 +3490,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     eprintln!("[fastboot-rs] Format FAIL: {}", reason);
                     std::process::exit(1);
                 }
-                other => {
-                    println!("[fastboot-rs] Format response: {:?}", other);
-                }
+                other => require_terminal_okay(other)?,
             }
         }
         Commands::GetStaged { out_file } => {
@@ -3615,15 +3581,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             );
 
             // Step 1: 获取 max-download-size
-            let max_download_size = match transport.send_cmd("getvar:max-download-size") {
-                Ok(_) => match transport.recv_response() {
-                    Ok(fastboot_protocol::FastbootResponse::Okay(val)) => {
-                        parse_max_download_size(&val)
-                    }
-                    _ => None,
-                },
-                _ => None,
-            };
+            let max_download_size = query_max_download_size(&mut transport)?;
 
             let chunk_size = max_download_size.unwrap_or(16 * 1024 * 1024); // 默认 16MB
             if let Some(limit) = max_download_size {
@@ -3720,9 +3678,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     eprintln!("[fastboot-rs] Shutdown FAIL: {}", reason);
                     std::process::exit(1);
                 }
-                Ok(other) => {
-                    println!("[fastboot-rs] Shutdown response: {:?}", other);
-                }
+                Ok(other) => require_terminal_okay(other)?,
                 Err(e) => {
                     // 设备可能已经断开（断电），读不到响应也是正常的
                     eprintln!(
@@ -3750,21 +3706,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     std::process::exit(1);
                 }
             };
-            let cmd = format!("flashing:{}", action);
-            transport.send_cmd(&cmd)?;
-            let resp = transport.recv_response()?;
-            match &resp {
-                fastboot_protocol::FastbootResponse::Okay(val) => {
-                    println!("[fastboot-rs] Flashing '{}' 成功: {}", action, val);
-                }
-                fastboot_protocol::FastbootResponse::Fail(reason) => {
-                    eprintln!("[fastboot-rs] Flashing '{}' 失败: {}", action, reason);
-                    std::process::exit(1);
-                }
-                other => {
-                    println!("[fastboot-rs] Flashing '{}' 响应: {:?}", action, other);
-                }
-            }
+            // AOSP do_oem_command joins flashing arguments with spaces.
+            let cmd = format!("flashing {action}");
+            run_control_command(&mut transport, &cmd, "");
         }
         Commands::Update { zip_file } => {
             let mut transport = match open_transport(use_usb, cli_serial.as_deref(), &addr, Duration::from_secs(3)) {
@@ -3786,11 +3730,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 }
             };
             let command = format!("gsi:{}", action.join(":"));
-            transport.send_cmd(&command)?;
-            let response = recv_and_print_info(&mut transport)?;
-            if let fastboot_protocol::FastbootResponse::Fail(reason) = response {
-                return Err(format!("{command} failed: {reason}").into());
-            }
+            run_control_command(&mut transport, &command, "");
         }
     }
 

@@ -40,6 +40,7 @@ virtualization here, not a sandbox for arbitrary or untrusted binaries.
 | `claim-unsupported` / `claim-fallback-denied` | `ENOTTY` permits one direct claim; rejection of that claim stops before alternate setting or bulk. |
 | `alt-failure` | An alternate-setting error after a successful claim stops before bulk. |
 | `probe-disconnected` / `probe-unsupported` | Inject `ENODEV` during erase's optional partition-type query and require no subsequent ioctl. A real Fastboot `FAILunsupported` packet on the same query still permits the modeled erase. |
+| `probe-data` | An unexpected DATA reply to the partition-type query prevents further USB I/O and leaves both modeled slots unchanged. |
 | `select-missing` | `-s FIXTURE-MISSING` with one device present exits nonzero, names the serial, and touches nothing: no claim, no commands, sentinel partitions unchanged. |
 | `select-a` / `select-b` | With devices A and B present, `-s` claims and flashes only the named device; the other keeps its sentinel partitions and is never claimed. |
 | `select-ambiguous` | Two devices without `-s` exit nonzero before any claim. |

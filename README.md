@@ -97,6 +97,10 @@ cargo build --release
 ./fastboot-rs reboot
 ```
 
+AOSP `format` 会先在主机生成 ext4/f2fs 文件系统镜像，再刷入设备。本项目当前的
+`format [--partition-type TYPE] PARTITION` 只发送厂商扩展 `format:...`；不等同于
+AOSP 主机格式化，也没有主机侧格式化回退。
+
 ## 🧪 单元测试
 
 运行协议编解码与状态机逻辑测试：

@@ -163,6 +163,8 @@ fn run(args: &[&str], script: Script) -> (Output, Transcript) {
                 if command == "boot" {
                     break;
                 } // boot disconnects after its status
+            } else if command.starts_with("erase:") || command.starts_with("set_active:") {
+                send(&mut stream, &script.terminal);
             } else {
                 panic!("forbidden/unmodelled command: {command}");
             }
@@ -938,6 +940,74 @@ fn update_preflight_sparse_and_split_errors_are_found_before_any_download() {
             0,
             "later image planning error must precede boot flash: {transcript:?}"
         );
+    }
+}
+
+#[test]
+fn unexpected_preflight_status_stops_before_any_payload_or_write() {
+    let files = Files::new("preflight-status");
+    let image = files.write("boot.img", &[0x25; 256]);
+    let boot = fastboot_protocol::BootImageBuilder::new().kernel(b"kernel".to_vec()).build();
+    let boot_image = files.write("complete-boot.img", &boot);
+    let package = files.zip(
+        "update.zip",
+        &[
+            ("android-info.txt", b"require product=test\n"),
+            ("boot.img", &[0x25; 256]),
+            ("system.img", &[0x31; 512]),
+        ],
+    );
+    let cases: &[(&[&str], &str)] = &[
+        (&["flash", "boot", &image], "has-slot:boot"),
+        (&["flash", "boot", &image], "is-logical:boot_a"),
+        (&["flash", "boot", &image], "partition-size:boot_a"),
+        (&["flash", "boot", &image], "max-download-size"),
+        (&["erase", "boot"], "partition-type:boot_a"),
+        (&["boot", &boot_image], "max-download-size"),
+        (&["flash:raw", "boot", &boot_image], "max-download-size"),
+        (&["wipe-super", &image], "max-download-size"),
+        (&["stage", &image], "max-download-size"),
+        (&["update", &package], "has-slot:boot"),
+        (&["update", &package], "max-download-size"),
+        (&["update", &package], "version-baseband"),
+        (&["--set-active=b"], "slot-count"),
+        (&["--set-active"], "current-slot"),
+    ];
+    let mut failures = Vec::new();
+    for &(args, variable) in cases {
+        let (output, transcript) = run(args, Script {
+            queries: vec![(variable.to_string(), b"DATA00000001".to_vec())],
+            ..Script::default()
+        });
+        let expected = format!("getvar:{variable}");
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        if transcript.commands.last() != Some(&expected)
+            || !transcript.payloads.is_empty()
+            || downloads(&transcript) != 0
+            || !writes(&transcript).is_empty()
+            || output.status.code() != Some(1)
+            || !stderr.contains(&expected)
+            || !stderr.contains("Data(1)")
+        {
+            failures.push(format!("{args:?}/{variable}: {transcript:?}, {output:?}"));
+        }
+    }
+    assert!(failures.is_empty(), "preflight proceeded or lost the diagnostic:\n{}", failures.join("\n"));
+}
+
+#[test]
+fn zero_or_unsupported_download_limit_can_stage_bytes() {
+    let files = Files::new("stage-no-limit");
+    let payload = b"staged bytes";
+    let image = files.write("payload.img", payload);
+    for response in [&b"OKAY0x0"[..], &b"FAILunsupported"[..]] {
+        let (output, transcript) = run(&["stage", &image], Script {
+            queries: vec![("max-download-size".to_string(), response.to_vec())],
+            ..Script::default()
+        });
+        assert!(output.status.success(), "{response:?}: {output:?}");
+        assert_eq!(transcript.commands, ["getvar:max-download-size", "download:0000000c"]);
+        assert_eq!(transcript.payloads, [payload.to_vec()]);
     }
 }
 
