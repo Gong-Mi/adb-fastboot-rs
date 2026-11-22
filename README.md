@@ -1,5 +1,7 @@
 # adb-fastboot-rs
 
+> **项目状态：未完工（WIP）。** 目前只覆盖部分 ADB / Fastboot 工作流，不能作为 AOSP Platform-Tools 的完整替代。ADB 安装的目标选择与递归 Sync v2、Fastboot 的 `flashall` 与完整 `update` / `-w` 编排仍有缺口。现有回环和隔离 usbfs 验收不能代替真机、fastbootd 和跨平台验收。
+
 100% 纯 Rust 实现的 Android Debug Bridge (ADB) 与 Fastboot 协议库及命令行工具套件。
 
 针对 Termux / Android 原生环境与交叉编译场景设计，零 C/C++ FFI 依赖、零 `libusb` / `abseil` / `protobuf` C 库依赖，天然支持 64K 页大小与 Termux / Android 系统。
