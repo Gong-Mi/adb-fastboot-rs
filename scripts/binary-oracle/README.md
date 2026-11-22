@@ -16,6 +16,7 @@ scripts/binary-oracle/
   run_matrix.py           # adb 命令矩阵 -> 一条 JSON/用例
   run_fb_matrix.py        # fastboot 命令矩阵 -> 一条 JSON/用例
   run_vendor_boot_parity.py # 在回环假设备上对比实际下载并写入的 vendor_boot 镜像
+  run_format_parity.py      # 回环验证真实 ext4/F2FS 生成、刷写顺序与安全拒绝
   vendor_boot_repack_reference.cpp # 用 AOSP 原版重打包逻辑生成独立参考
   diff_report.py          # 两份 adb 结果差异表
   diff_fb.py              # 两份 fastboot 结果差异表（wire / side / state / rc 分类）
@@ -368,10 +369,31 @@ python3 -B scripts/binary-oracle/diff_fb.py "$W/c.json" "$W/r.json" "$W/diff.md"
 记录、写入事件、最终状态与 stdout/stderr；文本只遮蔽 Fastboot 的耗时字段，不遮蔽
 分区/slot、长度、哈希或错误。`getvar-unknown` 预期在设备端收到 `FAIL`，但 CLI 仍退出
 0，这是 AOSP 的约定。退出码 `0` = 匹配，`1` = 记录完整但不匹配，`2` = 用例或证据
-不合格。已知仅输出不同的场景也会返回 `1`；`fetch-boot-out` 的文件相等不代表输出相等。
+不合格。仅输出不同也会返回 `1`，不会用相同的文件掩盖。`fetch-boot-out` 同时比较
+命令、分区状态、整文件 SHA-256 和 AOSP 风格的进度（仅遮蔽耗时）。
 
 旧报告可用无 `--expect` 的诊断模式查看，必须重新采集才能用严格模式。采集脚本的
 退出 `0` 只表示写出了记录；不把夹具自检当成 C/Rust 对拍，也不把回环当成设备验证。
+
+### 4.8 主机 format 的 C/Rust 对拍（显式 opt-in）
+
+使用非 root 用户和固定的 C/Rust 二进制。`TOOLS` 提供 Android 版 `mke2fs.android`
+及 `make_f2fs`；`MKE2FS_CONF` 是 C 参考版对应的 platform-tools 配置。脚本在新目录
+复制一份 C 客户端及其伴随工具，两侧均只连接自己启动的 127.0.0.1 假设备：
+
+```bash
+python3 -B scripts/binary-oracle/run_format_parity.py \
+    --rust "$RUST_FASTBOOT" --c "$C_FASTBOOT" --tools-dir "$TOOLS" \
+    --mke2fs-conf "$MKE2FS_CONF" --simg2img "$SIMG2IMG" \
+    --e2fsck "$E2FSCK" --fsck-f2fs "$FSCK_F2FS" --output "$NEW_OUTPUT"
+```
+
+验证实际下载包的目标槽、上限、顺序与完整 sparse span；用独立 `simg2img` 重建，并用
+`e2fsck -fn` 或支持 `--dry-run --no-kernel-check` 的 `fsck.f2fs` 检查私有普通文件。
+比较稳定的文件系统类型、容量、几何和特性，不要求随机 UUID、时间戳或 sparse 分段完全
+一致。对于 casefold，某些 C 组合（两次 `-E`，mke2fs 只保留最后一项）丢掉 RAID 几何；
+本测试独立核对 C 的 0/0 和 Rust 的 2/64，而不把 C 的丢参复制到 Rust。工具缺失、生成
+失败、错误镜像、传输失败等负控查明确的停手位置；已成功发出的先前块不承诺回滚。
 
 ---
 

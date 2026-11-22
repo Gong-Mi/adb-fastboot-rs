@@ -97,9 +97,18 @@ cargo build --release
 ./fastboot-rs reboot
 ```
 
-AOSP `format` 会先在主机生成 ext4/f2fs 文件系统镜像，再刷入设备。本项目当前的
-`format [--partition-type TYPE] PARTITION` 只发送厂商扩展 `format:...`；不等同于
-AOSP 主机格式化，也没有主机侧格式化回退。
+`fastboot-rs format PARTITION` 在主机生成 ext4 或 F2FS 的 Android sparse 镜像，再刷入
+选定的单个分区/槽；不会先发 `erase`。支持 `format[:TYPE[:SIZE]]`（SIZE 为十六进制
+字节数）、`--partition-type` / `--partition-size`，以及 `--fs-options=casefold,projid,compress`
+（`compress` 只支持 F2FS）。大小不得超过设备报告的容量，且必须按 4096 字节对齐。
+不支持 `--slot=all/other`，暂不接入 `-w` 的多分区格式化流程。
+
+仅 `format` 命令需要 Android 版文件系统生成工具：支持 `android_sparse` 的
+`mke2fs.android` / `mke2fs`，或支持 `-S ... -g android` 的 `make_f2fs`。工具从二进制
+所在目录和 PATH 的绝对目录中查找，也可用 `FASTBOOT_FS_TOOLS` 指定一个受信任的
+绝对目录；普通 Linux `mke2fs` 没有 `android_sparse` 时不能替代。临时镜像保存在主机
+私有目录；本版限制生成的 sparse 文件为 64 MiB（不是分区容量）。如设备只支持原来的
+厂商 `format:...` 线协议，显式使用 `format-vendor`，不会自动回退。
 
 ## 🧪 单元测试
 

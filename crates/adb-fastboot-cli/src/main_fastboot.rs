@@ -4,7 +4,9 @@ use std::path::{Path, PathBuf};
 use std::sync::mpsc;
 use std::thread;
 use std::time::Duration;
-use clap::{Parser, Subcommand};
+use clap::{CommandFactory, FromArgMatches, Parser, Subcommand};
+
+mod fastboot_format;
 use fastboot_protocol::{FastbootTcpTransport, FastbootTransport};
 #[cfg(feature = "usb")]
 use fastboot_protocol::usb_android::UsbfsFastbootDevice;
@@ -209,6 +211,10 @@ struct Cli {
     #[arg(long, global = true)]
     disable_verification: bool,
 
+    /// Enable casefold, projid or compress on the filesystem created by format.
+    #[arg(long, global = true)]
+    fs_options: Option<String>,
+
     /// Verbose output (AOSP --verbose / -v).
     #[arg(short = 'v', long, global = true)]
     verbose: bool,
@@ -401,8 +407,18 @@ enum Commands {
     },
     /// Shut down the device (sends reboot-shutdown)
     Shutdown,
-    /// Send a vendor format command; not AOSP host-side filesystem generation.
+    /// Generate and flash a host ext4/f2fs image (also format[:TYPE[:SIZE]]).
     Format {
+        partition: String,
+        /// Override the detected filesystem type: ext4 or f2fs.
+        #[arg(long)]
+        partition_type: Option<String>,
+        /// Override the detected size, in hexadecimal bytes (at most the partition size).
+        #[arg(long)]
+        partition_size: Option<String>,
+    },
+    /// Send the legacy vendor format wire command, without a host-generated image.
+    FormatVendor {
         partition: String,
         #[arg(long)]
         partition_type: Option<String>,
@@ -1108,7 +1124,7 @@ fn fetch_to_file(
     offset: Option<u64>,
     size: Option<u64>,
     slot: &fastboot_protocol::SlotSelection,
-) -> Result<fastboot_protocol::FastbootResponse, Box<dyn std::error::Error>> {
+) -> Result<(), Box<dyn std::error::Error>> {
     if size.is_some() && offset.is_none() {
         return Err("fetch size requires an offset".into());
     }
@@ -1121,16 +1137,20 @@ fn fetch_to_file(
 
     if let (Some(offset), None) = (offset, size) {
         let mut output = PendingOutput::new(Path::new(out_file))?;
-        let command = fastboot_protocol::fetch(&partition, Some(offset), None);
-        transport.send_cmd(&command)?;
-        let data_size = recv_data_size(transport, "fetch")?;
-        if data_size > max_fetch_size {
-            return Err(format!("fetch returned {data_size} bytes, exceeding max-fetch-size {max_fetch_size}").into());
-        }
-        offset.checked_add(data_size).ok_or("fetch range overflows u64")?;
-        let response = receive_payload(transport, &mut output.file, data_size)?;
+        let action = format!("Fetching {partition} (offset={offset:x})");
+        with_fetch_status(Some(&action), || {
+            let command = fastboot_protocol::fetch(&partition, Some(offset), None);
+            transport.send_cmd(&command)?;
+            let data_size = recv_data_size_with_output(transport, "fetch", true)?;
+            if data_size > max_fetch_size {
+                return Err(format!("fetch returned {data_size} bytes, exceeding max-fetch-size {max_fetch_size}").into());
+            }
+            offset.checked_add(data_size).ok_or("fetch range overflows u64")?;
+            receive_payload_with_output(transport, &mut output.file, data_size, true)?;
+            Ok(())
+        })?;
         output.publish()?;
-        return Ok(response);
+        return Ok(());
     }
 
     let (offset, size) = match (offset, size) {
@@ -1143,9 +1163,9 @@ fn fetch_to_file(
     }
 
     let mut output = PendingOutput::new(Path::new(out_file))?;
-    let response = fetch_range(transport, &partition, &mut output.file, offset, size, max_fetch_size)?;
+    fetch_range(transport, &partition, &mut output.file, offset, size, max_fetch_size, true)?;
     output.publish()?;
-    Ok(response)
+    Ok(())
 }
 
 fn max_fetch_size(transport: &mut FastbootConnection) -> Result<u64, Box<dyn std::error::Error>> {
@@ -1174,21 +1194,41 @@ fn fetch_range(
     mut offset: u64,
     mut remaining: u64,
     chunk_limit: u64,
-) -> Result<fastboot_protocol::FastbootResponse, Box<dyn std::error::Error>> {
-    let mut final_response = fastboot_protocol::FastbootResponse::Okay(String::new());
+    cli_progress: bool,
+) -> Result<(), Box<dyn std::error::Error>> {
     while remaining > 0 {
         let chunk_size = remaining.min(chunk_limit);
-        let command = fastboot_protocol::fetch(partition, Some(offset), Some(chunk_size));
-        transport.send_cmd(&command)?;
-        let data_size = recv_data_size(transport, "fetch")?;
-        if data_size != chunk_size {
-            return Err(format!("fetch returned {data_size} bytes, requested {chunk_size}").into());
-        }
-        final_response = receive_payload(transport, output, data_size)?;
+        let action = cli_progress.then(|| format!("Fetching {partition} (offset={offset:x}, size={chunk_size:x})"));
+        with_fetch_status(action.as_deref(), || {
+            let command = fastboot_protocol::fetch(partition, Some(offset), Some(chunk_size));
+            transport.send_cmd(&command)?;
+            let data_size = recv_data_size_with_output(transport, "fetch", cli_progress)?;
+            if data_size != chunk_size {
+                return Err(format!("fetch returned {data_size} bytes, requested {chunk_size}").into());
+            }
+            receive_payload_with_output(transport, output, data_size, cli_progress)?;
+            Ok(())
+        })?;
         offset += chunk_size;
         remaining -= chunk_size;
     }
-    Ok(final_response)
+    Ok(())
+}
+
+fn with_fetch_status(
+    action: Option<&str>,
+    transfer: impl FnOnce() -> Result<(), Box<dyn std::error::Error>>,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let started = action.map(status_prolog);
+    let result = transfer();
+    if let Some(started) = started {
+        match &result {
+            Ok(()) => status_epilog_okay(started),
+            Err(error) => eprintln!("FAILED ({error})"),
+        }
+    }
+    // Propagate failure normally so PendingOutput removes its staging file.
+    result
 }
 
 /// Both upload and fetch first require DATA, not a bare OKAY. INFO/TEXT
@@ -1197,11 +1237,15 @@ fn recv_data_size(
     transport: &mut FastbootConnection,
     operation: &str,
 ) -> Result<u64, Box<dyn std::error::Error>> {
-    let mut info_logs = Vec::new();
-    let response = transport.recv_response_with_info(&mut info_logs)?;
-    for info in info_logs {
-        println!("[fastboot-rs] INFO {}", info);
-    }
+    recv_data_size_with_output(transport, operation, false)
+}
+
+fn recv_data_size_with_output(
+    transport: &mut FastbootConnection,
+    operation: &str,
+    cli_progress: bool,
+) -> Result<u64, Box<dyn std::error::Error>> {
+    let response = recv_and_log(transport, cli_progress)?;
     match response {
         fastboot_protocol::FastbootResponse::Data(size) if size > 0 => Ok(u64::from(size)),
         fastboot_protocol::FastbootResponse::Data(_) => Err(format!("{operation} returned zero bytes").into()),
@@ -1216,6 +1260,15 @@ fn receive_payload(
     transport: &mut FastbootConnection,
     output: &mut impl Write,
     size: u64,
+) -> Result<fastboot_protocol::FastbootResponse, Box<dyn std::error::Error>> {
+    receive_payload_with_output(transport, output, size, false)
+}
+
+fn receive_payload_with_output(
+    transport: &mut FastbootConnection,
+    output: &mut impl Write,
+    size: u64,
+    cli_progress: bool,
 ) -> Result<fastboot_protocol::FastbootResponse, Box<dyn std::error::Error>> {
     // Keep USB reads large enough for the backend's bulk cap without putting
     // a MiB array on the stack or allocating the entire advertised payload.
@@ -1233,18 +1286,34 @@ fn receive_payload(
         output.write_all(&buffer[..count])?;
         remaining -= count as u64;
     }
-    recv_and_print_info(transport)
-        .map_err(|error| format!("failed to receive terminal status: {error}").into())
+    let result = (|| {
+        let response = recv_and_log(transport, cli_progress)?;
+        require_terminal_okay(&response)?;
+        Ok::<_, Box<dyn std::error::Error>>(response)
+    })();
+    result.map_err(|error| format!("failed to receive terminal status: {error}").into())
+}
+
+fn recv_and_log(
+    transport: &mut FastbootConnection,
+    cli_progress: bool,
+) -> Result<fastboot_protocol::FastbootResponse, Box<dyn std::error::Error>> {
+    let mut info_logs = Vec::new();
+    let response = transport.recv_response_with_info(&mut info_logs);
+    for info in info_logs {
+        if cli_progress {
+            eprintln!("{}", format_getvar_all_info_line(&info));
+        } else {
+            println!("[fastboot-rs] INFO {}", info);
+        }
+    }
+    Ok(response?)
 }
 
 fn recv_and_print_info(
     transport: &mut FastbootConnection,
 ) -> Result<fastboot_protocol::FastbootResponse, Box<dyn std::error::Error>> {
-    let mut info_logs = Vec::new();
-    let response = transport.recv_response_with_info(&mut info_logs)?;
-    for info in info_logs {
-        println!("[fastboot-rs] INFO {}", info);
-    }
+    let response = recv_and_log(transport, false)?;
     require_terminal_okay(&response)?;
     Ok(response)
 }
@@ -2771,7 +2840,7 @@ fn flash_vendor_ramdisk(
     }
     let mut original = Vec::new();
     original.try_reserve_exact(size as usize)?;
-    fetch_range(transport, target, &mut original, 0, size, fetch_limit)?;
+    fetch_range(transport, target, &mut original, 0, size, fetch_limit, false)?;
     let repacked = fastboot_protocol::vendor_boot::repack_vendor_ramdisk(&original, name, ramdisk, dtb)
         .map_err(|error| format!("vendor_boot repack failed: {error}"))?;
     drop(original);
@@ -2831,6 +2900,7 @@ fn validate_supported_options(cli: &Cli) -> Result<(), Box<dyn std::error::Error
                 | Some(Commands::FlashRaw { .. })
                 | Some(Commands::Erase { .. })
                 | Some(Commands::Format { .. })
+                | Some(Commands::FormatVendor { .. })
                 | Some(Commands::Fetch { .. })
                 | Some(Commands::Update { .. })
         )
@@ -2848,9 +2918,35 @@ fn validate_supported_options(cli: &Cli) -> Result<(), Box<dyn std::error::Error
     Ok(())
 }
 
+fn parse_cli() -> (Cli, Option<String>) {
+    use clap::error::{ContextKind, ContextValue};
+    let args = std::env::args_os().collect::<Vec<_>>();
+    match Cli::try_parse_from(&args) {
+        Ok(cli) => (cli, None),
+        Err(error) => {
+            // Register only the token Clap identified as a subcommand, never
+            // rewrite a serial, file path or positional argument starting format:.
+            let Some(ContextValue::String(name)) = error.get(ContextKind::InvalidSubcommand) else {
+                error.exit();
+            };
+            let Some(suffix) = name.strip_prefix("format:") else {
+                error.exit();
+            };
+            let matches = Cli::command()
+                .mut_subcommand("format", |format| format.alias(name.clone()))
+                .get_matches_from(&args);
+            let cli = Cli::from_arg_matches(&matches).unwrap_or_else(|err| err.exit());
+            (cli, Some(suffix.to_owned()))
+        }
+    }
+}
+
 fn main() -> Result<(), Box<dyn std::error::Error>> {
-    let cli = Cli::parse();
+    let (cli, format_suffix) = parse_cli();
     validate_supported_options(&cli)?;
+    if cli.fs_options.is_some() && !matches!(cli.command, Some(Commands::Format { .. })) {
+        return Err("--fs-options is only supported by host-side format".into());
+    }
     if cli.dtb.is_some()
         && !matches!(&cli.command, Some(Commands::Flash { partition, .. }) if vendor_ramdisk_target(partition).is_some())
     {
@@ -3398,6 +3494,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             }
         }
         Commands::Fetch { partition, out_file, offset, size } => {
+            let started = std::time::Instant::now();
             let mut transport = match open_transport(use_usb, cli_serial.as_deref(), &addr, Duration::from_secs(3)) {
                 Ok(t) => t,
                 Err(e) => {
@@ -3405,18 +3502,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     std::process::exit(1);
                 }
             };
-            let resp = fetch_to_file(
-                &mut transport,
-                &partition,
-                &out_file,
-                offset,
-                size,
-                &slot_selection,
-            )?;
-            println!(
-                "[fastboot-rs] Fetched partition '{}' to '{}': {:?}",
-                partition, out_file, resp
-            );
+            fetch_to_file(&mut transport, &partition, &out_file, offset, size, &slot_selection)?;
+            print_finished(started);
         }
         Commands::Continue => {
             let mut transport = match open_transport(use_usb, cli_serial.as_deref(), &addr, Duration::from_secs(3)) {
@@ -3467,7 +3554,17 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             let label = format!("Snapshot {}", action.as_deref().unwrap_or_default());
             run_control_command(&mut transport, &cmd, &label);
         }
-        Commands::Format { partition, partition_type } => {
+        Commands::Format { partition, partition_type, partition_size } => {
+            let started = std::time::Instant::now();
+            let request = fastboot_format::Request::new(
+                &partition, &slot_selection, format_suffix.as_deref(),
+                partition_type.as_deref(), partition_size.as_deref(), cli.fs_options.as_deref(),
+            )?;
+            let mut transport = open_transport(use_usb, cli_serial.as_deref(), &addr, Duration::from_secs(3))?;
+            fastboot_format::run(&mut transport, request)?;
+            print_finished(started);
+        }
+        Commands::FormatVendor { partition, partition_type } => {
             let wire_partition = slot_selection.partition_name(&partition)?;
             let mut transport = match open_transport(use_usb, cli_serial.as_deref(), &addr, Duration::from_secs(3)) {
                 Ok(t) => t,

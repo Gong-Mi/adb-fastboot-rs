@@ -175,7 +175,7 @@ fn run_cli_stream(args: &[&str], script: impl FnOnce(TcpStream) + Send + 'static
 fn control_commands_require_okay_and_do_not_treat_data_as_success() {
     let cases: &[(&[&str], &[u8])] = &[
         (&["continue"], b"continue"),
-        (&["format", "userdata"], b"format:userdata"), // legacy vendor extension
+        (&["format-vendor", "userdata"], b"format:userdata"),
         (&["flashing", "get_unlock_ability"], b"flashing get_unlock_ability"),
         (&["snapshot-update"], b"snapshot-update:"),
         (&["snapshot-update", "merge"], b"snapshot-update:merge"),
@@ -645,7 +645,12 @@ fn fetch_consumes_each_post_data_status_before_the_next_command() {
     });
     assert!(output.status.success(), "{output:?}");
     assert_eq!(std::fs::read(&destination).unwrap(), b"abcdef");
-    assert!(String::from_utf8_lossy(&output.stdout).contains("second"), "{output:?}");
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.contains("Fetching boot (offset=0, size=3)"), "{output:?}");
+    assert!(stderr.contains("Fetching boot (offset=3, size=3)"), "{output:?}");
+    assert!(stderr.contains("(bootloader) OKAY FAIL DATA end"), "{output:?}");
+    assert_eq!(stderr.matches("OKAY [").count(), 2, "{output:?}");
+    assert!(stderr.lines().last().unwrap().starts_with("Finished. Total time: "), "{output:?}");
 }
 
 #[test]
