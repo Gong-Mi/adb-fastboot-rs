@@ -63,6 +63,15 @@ cargo build --release
 ./adb-rs reboot bootloader
 ```
 
+单文件 `push` / `pull` 支持显式 `-z zstd`，条件是目标同时支持 `sendrecv_v2`、
+`sendrecv_v2_zstd`。`-z any` 按目标能力选 Zstd、不压缩 V2 或 V1；点名 `zstd` 不静默回退。
+经支持 transport ID 能力查询的 ADB server 时，协商绑定选中的 transport ID，在原连接上打开 `sync:`；
+选择失败或能力查询失败不会换设备。`-s HOST:PORT` 直连时，从同一连接的 CNXN 读取能力。
+
+默认传输仍使用 V1。`-Z` / `-z none` 在支持 `sendrecv_v2` 的显式 TCP 直连上使用不压缩 V2，
+经 server 时仍用 V1。目录推送保留 V1 路径，不接受 `-z zstd` / `-z any`。不支持 Brotli、LZ4，
+也不发布全局 `sendrecv_v2` 能力。Zstd 在每个文件内使用一条流；失败的 V2 下载不替换本地文件。
+
 ### 2. `fastboot-rs` (Fastboot 命令行工具)
 
 ```bash

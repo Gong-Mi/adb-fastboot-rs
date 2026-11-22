@@ -68,10 +68,9 @@ pub fn can_use_feature(device_features: &[String], feature: &str) -> bool {
 /// - shell_v2 / cmd           — shell v2 framing + legacy `cmd:` service.
 ///
 /// NOT advertised: stat_v2, ls_v2, sendrecv_v2 and its compression/dry-run
-/// variants, and fixed_push_symlink_timestamp. Their codecs exist but the
-/// CLI SYNC path does not implement these operations end-to-end; regular
-/// recursive push also does not transfer symlinks. Do not advertise codec
-/// support as an operational capability.
+/// variants, and fixed_push_symlink_timestamp. Single-file SYNC can opt in
+/// to V2/Zstd on a negotiated transport; that is not a host-wide capability.
+/// Regular recursive push does not transfer symlinks.
 ///
 /// Also not advertised: remount_shell, track_app, devraw, app_info,
 /// server_status, openscreen_mdns, devicetracker_proto_format, track_mdns,

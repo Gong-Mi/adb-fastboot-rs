@@ -42,7 +42,7 @@ pub const SYNC_LSTAT_V2: u32 = SYNC_LST2;
 
 /// sendrecv_v2 protocol
 pub const SYNC_SEND_V2: u32 = 0x32444E53; // "SND2"
-pub const SYNC_RECV_V2: u32 = 0x32505643; // "RCV2"
+pub const SYNC_RECV_V2: u32 = u32::from_le_bytes(*b"RCV2"); // AOSP file_sync_protocol.h
 pub const SYNC_QUIT: u32 = 0x54495551;    // "QUIT"
 pub const SYNC_FLAG_NONE: u32 = 0;
 pub const SYNC_FLAG_BROTLI: u32 = 1;

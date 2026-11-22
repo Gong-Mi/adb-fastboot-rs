@@ -174,10 +174,11 @@ fn explicit_server_unavailable_never_falls_back_to_direct_tcp_device() {
     let device = TcpListener::bind("127.0.0.1:0").unwrap();
     device.set_nonblocking(true).unwrap();
     let serial = device.local_addr().unwrap().to_string();
-    for case in ["push", "pull"] {
+    for (case, explicit_uncompressed) in [("push", false), ("pull", false), ("push", true), ("pull", true)] {
         let output = tmp.0.join("output");
         let mut cmd = Command::new(env!("CARGO_BIN_EXE_adb-rs"));
         cmd.args(["-P", "1", "-s", &serial, case]);
+        if explicit_uncompressed { cmd.arg("-Z"); }
         if case == "push" { cmd.arg(&input).arg("/remote/file"); }
         else { cmd.arg("/remote/file").arg(&output); }
         let result = cmd.env("ANDROID_ADB_SERVER_PORT", "1").stdin(Stdio::null()).output().unwrap();

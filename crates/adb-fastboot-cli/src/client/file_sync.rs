@@ -37,6 +37,10 @@ use super::protocol;
 use super::auth::default_auth;
 use super::transport::{open_adb_transport, connect_and_handshake_with_tls_upgrade};
 
+mod direct_v2;
+mod server_v2;
+mod zstd_stream;
+
 /// Max payload chunk size for sync DATA messages (64 KB).
 const MAX_CHUNK: usize = 64 * 1024;
 
@@ -164,40 +168,85 @@ fn resolve_remote_file_target(
 }
 
 // ---------------------------------------------------------------------------
-// Public API — existing single-file push/pull (unchanged)
+// Public API — single-file push/pull and transport routing
 // ---------------------------------------------------------------------------
 
-/// Open SYNC on the uniquely selected USB transport through the specified
-/// server. A failed selector is authoritative: do not fall back to another
-/// device or to a direct `open_first()`.
-fn open_usb_sync_server(server_addr: &str) -> Result<AdbServerTransport, Box<dyn std::error::Error>> {
-    let mut server = AdbServerTransport::connect_timeout(server_addr, Duration::from_millis(300))
-        .map_err(|e| format!("-d requires an ADB server that can select a unique USB device: {e}"))?;
-    server.switch_service("host:transport-usb")?;
-    server.send_host_request("sync:")?;
-    server.read_status()?;
-    Ok(server)
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SyncCompression {
+    Default,
+    NoCompression,
+    Zstd,
+    Any,
 }
 
-/// CLI USB selector path, using raw SYNC over the selected server connection.
-pub fn push_usb_server(server_addr: &str, local: &str, remote: &str, sync: bool)
+impl SyncCompression {
+    fn selects_codec(self) -> bool {
+        matches!(self, Self::Zstd | Self::Any)
+    }
+}
+
+fn sync_v2_codec<'a>(
+    compression: SyncCompression,
+    features: impl IntoIterator<Item = &'a str>,
+) -> Result<Option<direct_v2::Codec>, Box<dyn std::error::Error>> {
+    let mut base = false;
+    let mut zstd = false;
+    for feature in features {
+        match feature {
+            adb_protocol::FEATURE_SENDRECV_V2 => base = true,
+            adb_protocol::FEATURE_SENDRECV_V2_ZSTD => zstd = true,
+            _ => {}
+        }
+    }
+    let zstd = base && zstd;
+    match compression {
+        SyncCompression::Default => Ok(None),
+        SyncCompression::Zstd if !zstd => Err("-z zstd requires peer sendrecv_v2 and sendrecv_v2_zstd; no uncompressed fallback".into()),
+        SyncCompression::Zstd | SyncCompression::Any if zstd => Ok(Some(direct_v2::Codec::Zstd)),
+        _ if base => Ok(Some(direct_v2::Codec::Plain)),
+        _ => Ok(None),
+    }
+}
+
+fn explicit_tcp(serial: Option<&str>) -> bool {
+    // Same explicit TCP predicate as client::transport::open_adb_transport.
+    serial.is_some_and(|serial| serial.contains(':'))
+}
+
+/// -d always uses the selected server; never open the first physical device
+/// after a failed or ambiguous selector.
+fn connect_usb_server(server_addr: &str) -> Result<AdbServerTransport, Box<dyn std::error::Error>> {
+    AdbServerTransport::connect_timeout(server_addr, Duration::from_millis(300))
+        .map_err(|error| format!("-d requires an ADB server that can select a unique USB device: {error}").into())
+}
+
+fn require_regular_compressed_source(local: &str, compression: SyncCompression)
     -> Result<(), Box<dyn std::error::Error>>
 {
-    let mut server = open_usb_sync_server(server_addr)?;
+    if compression.selects_codec() && !fs::symlink_metadata(local)?.is_file() {
+        return Err("compressed SYNC push requires a single regular file".into());
+    }
+    Ok(())
+}
+
+pub fn push_usb_server(
+    server_addr: &str, local: &str, remote: &str, sync: bool, compression: SyncCompression,
+) -> Result<(), Box<dyn std::error::Error>> {
+    require_regular_compressed_source(local, compression)?;
+    let (mut server, codec) = server_v2::open(connect_usb_server(server_addr)?, server_v2::Target::Usb, compression)?;
     if Path::new(local).is_dir() {
         let files = build_local_file_list(local, remote)?;
         push_files_server(&mut server, &files, sync)
     } else {
-        push_file_server(&mut server, local, remote, sync)
+        push_selected_server(server, local, remote, sync, codec)
     }
 }
 
-/// CLI USB selector path for a single-file pull (same scope as `pull`).
-pub fn pull_usb_server(server_addr: &str, remote: &str, local: &str, preserve: bool)
-    -> Result<(), Box<dyn std::error::Error>>
-{
-    let mut server = open_usb_sync_server(server_addr)?;
-    pull_file_server(&mut server, remote, local, preserve)
+pub fn pull_usb_server(
+    server_addr: &str, remote: &str, local: &str, preserve: bool, compression: SyncCompression,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let (server, codec) = server_v2::open(connect_usb_server(server_addr)?, server_v2::Target::Usb, compression)?;
+    pull_selected_server(server, remote, local, preserve, codec)
 }
 
 /// Push a local file or directory to a remote path on the device.
@@ -215,34 +264,40 @@ pub fn push(
     serial: Option<&str>, local: &str, remote: &str, sync: bool,
 ) -> Result<(), Box<dyn std::error::Error>> {
     let server_addr = format!("127.0.0.1:{}", adb_server_port());
-    push_at(serial, local, remote, sync, &server_addr, false)
+    push_at(serial, local, remote, sync, &server_addr, false, SyncCompression::Default)
 }
 
 /// CLI variant preserves the server selected by -P/-L.
 pub fn push_at(
     serial: Option<&str>, local: &str, remote: &str, sync: bool,
-    server_addr: &str, require_server: bool,
+    server_addr: &str, require_server: bool, compression: SyncCompression,
 ) -> Result<(), Box<dyn std::error::Error>> {
+    require_regular_compressed_source(local, compression)?;
     if Path::new(local).is_dir() {
         return push_dir_at(serial, local, remote, sync, server_addr, require_server);
     }
     // Priority 1: selected ADB server
-    if let Ok(mut server) = AdbServerTransport::connect_timeout(server_addr, Duration::from_millis(300)) {
-        server.switch_transport(serial)?;
-        server.send_host_request("sync:")?;
-        server.read_status()?;
-        return push_file_server(&mut server, local, remote, sync);
+    if let Ok(server) = AdbServerTransport::connect_timeout(server_addr, Duration::from_millis(300)) {
+        let (server, codec) = server_v2::open(server, server_v2::Target::Device(serial), compression)?;
+        return push_selected_server(server, local, remote, sync, codec);
     }
     if require_server {
         return Err(format!("ADB server {server_addr} unavailable; refusing direct device fallback").into());
     }
 
     // Priority 2: direct USB/TCP
+    if compression.selects_codec() && !explicit_tcp(serial) {
+        return Err("compressed SYNC requires a selected server or an explicit TCP endpoint".into());
+    }
     let transport = open_adb_transport(serial, false, Duration::from_secs(3))?;
-    let (_info, mut transport) =
+    let (info, mut transport) =
         connect_and_handshake_with_tls_upgrade(transport, b"host::", default_auth())?;
+    let codec = if explicit_tcp(serial) {
+        let features = adb_protocol::parse_banner_features(&info.banner);
+        sync_v2_codec(compression, features.iter().map(String::as_str))?
+    } else { None };
     let (local_id, remote_id) = protocol::open_service(&mut transport, "sync:", 1)?;
-    push_file_direct(&mut transport, local_id, remote_id, local, remote, sync)
+    push_file_direct(&mut transport, local_id, remote_id, local, remote, sync, codec)
 }
 
 /// Pull a remote file from the device to a local path.
@@ -253,30 +308,35 @@ pub fn pull(
     serial: Option<&str>, remote: &str, local: &str, preserve: bool,
 ) -> Result<(), Box<dyn std::error::Error>> {
     let server_addr = format!("127.0.0.1:{}", adb_server_port());
-    pull_at(serial, remote, local, preserve, &server_addr, false)
+    pull_at(serial, remote, local, preserve, &server_addr, false, SyncCompression::Default)
 }
 
 /// CLI variant preserves the server selected by -P/-L.
 pub fn pull_at(
     serial: Option<&str>, remote: &str, local: &str, preserve: bool,
-    server_addr: &str, require_server: bool,
+    server_addr: &str, require_server: bool, compression: SyncCompression,
 ) -> Result<(), Box<dyn std::error::Error>> {
-    if let Ok(mut server) = AdbServerTransport::connect_timeout(server_addr, Duration::from_millis(300)) {
-        server.switch_transport(serial)?;
-        server.send_host_request("sync:")?;
-        server.read_status()?;
-        return pull_file_server(&mut server, remote, local, preserve);
+    if let Ok(server) = AdbServerTransport::connect_timeout(server_addr, Duration::from_millis(300)) {
+        let (server, codec) = server_v2::open(server, server_v2::Target::Device(serial), compression)?;
+        return pull_selected_server(server, remote, local, preserve, codec);
     }
     if require_server {
         return Err(format!("ADB server {server_addr} unavailable; refusing direct device fallback").into());
     }
 
     // Priority 2: direct USB/TCP
+    if compression.selects_codec() && !explicit_tcp(serial) {
+        return Err("compressed SYNC requires a selected server or an explicit TCP endpoint".into());
+    }
     let transport = open_adb_transport(serial, false, Duration::from_secs(3))?;
-    let (_info, mut transport) =
+    let (info, mut transport) =
         connect_and_handshake_with_tls_upgrade(transport, b"host::", default_auth())?;
+    let codec = if explicit_tcp(serial) {
+        let features = adb_protocol::parse_banner_features(&info.banner);
+        sync_v2_codec(compression, features.iter().map(String::as_str))?
+    } else { None };
     let (local_id, remote_id) = protocol::open_service(&mut transport, "sync:", 1)?;
-    pull_file_direct(&mut transport, local_id, remote_id, remote, local, preserve)
+    pull_file_direct(&mut transport, local_id, remote_id, remote, local, preserve, codec)
 }
 
 // ---------------------------------------------------------------------------
@@ -644,6 +704,7 @@ fn push_file_direct(
     local: &str,
     remote: &str,
     sync: bool,
+    codec: Option<direct_v2::Codec>,
 ) -> Result<(), Box<dyn std::error::Error>> {
     // AOSP do_sync_push stats the destination first and sends to the resolved
     // dst_path; sync_send then compares that resolved path (`:1537`).
@@ -675,6 +736,16 @@ fn push_file_direct(
             }
         }
     }
+    let mode = local_send_mode(local_path)?;
+    if let Some(codec) = codec {
+        if mode_is_reg(mode) {
+            let mut reader = DirectSyncReader::new(transport, local_id, remote_id);
+            return direct_v2::push(&mut reader, local_path, &target, mode, mtime, codec);
+        }
+        if codec == direct_v2::Codec::Zstd {
+            return Err("compressed SYNC push requires a single regular file".into());
+        }
+    }
     let file_data = std::fs::read(local_path)
         .map_err(|e| format!("Cannot read local file '{local}': {e}"))?;
 
@@ -682,7 +753,7 @@ fn push_file_direct(
 
     // Build SEND request (sync header + path,mode). AOSP uses lstat()'s st_mode.
     let mut send_buf = Vec::new();
-    build_sync_send_req(&target, local_send_mode(local_path)?, &mut send_buf)
+    build_sync_send_req(&target, mode, &mut send_buf)
         .map_err(|e| format!("Build SEND req failed: {e}"))?;
     protocol::send_wrte(transport, local_id, remote_id, &send_buf)?;
 
@@ -883,6 +954,7 @@ fn pull_file_direct(
     remote: &str,
     local: &str,
     preserve: bool,
+    codec: Option<direct_v2::Codec>,
 ) -> Result<(), Box<dyn std::error::Error>> {
     println!("[adb-rs] Pulling '{}' -> '{}'", remote, local);
     let mut reader = DirectSyncReader::new(transport, local_id, remote_id);
@@ -891,6 +963,11 @@ fn pull_file_direct(
     } else {
         None
     };
+    if let Some(codec) = codec {
+        let written = direct_v2::pull(&mut reader, remote, Path::new(local), attrs, codec)?;
+        println!("[adb-rs] Pull complete: '{}' -> '{}' ({} bytes)", remote, local, written);
+        return Ok(());
+    }
 
     let mut recv_buf = Vec::new();
     build_sync_recv_req(remote, &mut recv_buf)
@@ -1171,13 +1248,13 @@ fn read_raw_sync(
     Ok((sync_hdr, payload))
 }
 
-/// Push a file via server bridge forwarding mode (raw sync protocol).
-fn push_file_server(
+/// Resolve the destination and apply --sync before emitting either SEND or SND2.
+fn prepare_server_push(
     transport: &mut dyn Transport,
     local: &str,
     remote: &str,
     sync: bool,
-) -> Result<(), Box<dyn std::error::Error>> {
+) -> Result<Option<(String, u32)>, Box<dyn std::error::Error>> {
     // Same AOSP do_sync_push destination resolution as the direct path.
     let (remote_present, remote_is_dir) = match stat_server(transport, remote) {
         Ok(st) => (remote_exists(&st), mode_is_dir(st.mode)),
@@ -1197,10 +1274,43 @@ fn push_file_server(
         if let Ok(st) = stat_server(transport, remote) {
             if sync_equal(&st, mtime) {
                 println!("[adb-rs] Skipped '{}' (remote mtime matches)", remote);
-                return Ok(());
+                return Ok(None);
             }
         }
     }
+    Ok(Some((target, mtime)))
+}
+
+fn push_selected_server(
+    mut server: AdbServerTransport,
+    local: &str,
+    remote: &str,
+    sync: bool,
+    codec: Option<direct_v2::Codec>,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let Some(codec) = codec else { return push_file_server(&mut server, local, remote, sync); };
+    let Some((remote, mtime)) = prepare_server_push(&mut server, local, remote, sync)? else { return Ok(()); };
+    let path = Path::new(local);
+    let mode = local_send_mode(path)?;
+    if !mode_is_reg(mode) {
+        return Err("Sync v2 push requires a regular file".into());
+    }
+    let mut channel = server_v2::Channel(server.into_inner());
+    direct_v2::push(&mut channel, path, &remote, mode, mtime, codec)?;
+    println!("[adb-rs] Push complete: '{}' -> '{}'", local, remote);
+    Ok(())
+}
+
+/// Push a file via server bridge forwarding mode (raw sync protocol).
+fn push_file_server(
+    transport: &mut dyn Transport,
+    local: &str,
+    remote: &str,
+    sync: bool,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let Some((remote, mtime)) = prepare_server_push(transport, local, remote, sync)? else { return Ok(()); };
+    let remote = remote.as_str();
+    let local_path = Path::new(local);
     let file_data = std::fs::read(local_path)
         .map_err(|e| format!("Cannot read local file '{local}': {e}"))?;
 
@@ -1240,6 +1350,21 @@ fn push_file_server(
     }
 
     println!("[adb-rs] Push complete: '{}' -> '{}'", local, remote);
+    Ok(())
+}
+
+fn pull_selected_server(
+    mut server: AdbServerTransport,
+    remote: &str,
+    local: &str,
+    preserve: bool,
+    codec: Option<direct_v2::Codec>,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let Some(codec) = codec else { return pull_file_server(&mut server, remote, local, preserve); };
+    let attrs = if preserve { Some(stat_server(&mut server, remote)?) } else { None };
+    let mut channel = server_v2::Channel(server.into_inner());
+    let size = direct_v2::pull(&mut channel, remote, Path::new(local), attrs, codec)?;
+    println!("[adb-rs] Pull complete: '{}' -> '{}' ({} bytes)", remote, local, size);
     Ok(())
 }
 
@@ -1641,7 +1766,7 @@ mod tests {
                 direct, outcome, completed: 0, status_acks: 0, stats: 0,
             };
             let result = match (direct, batch) {
-                (true, false) => push_file_direct(&mut peer, 7, 41, &files[0].local, &files[0].remote, false),
+                (true, false) => push_file_direct(&mut peer, 7, 41, &files[0].local, &files[0].remote, false, None),
                 (true, true) => push_files_direct(&mut peer, 7, 41, &files, false),
                 (false, false) => push_file_server(&mut peer, &files[0].local, &files[0].remote, false),
                 (false, true) => push_files_server(&mut peer, &files, false),
@@ -1786,7 +1911,7 @@ mod tests {
         let destination = std::env::temp_dir().join(format!("adb-rs-preserve-{}", std::process::id()));
         let _ = fs::remove_file(&destination);
 
-        pull_file_direct(&mut transport, 1, 2, "/remote/file", destination.to_str().unwrap(), true).unwrap();
+        pull_file_direct(&mut transport, 1, 2, "/remote/file", destination.to_str().unwrap(), true, None).unwrap();
 
         let metadata = fs::metadata(&destination).unwrap();
         assert_eq!(fs::read(&destination).unwrap(), b"pulled");

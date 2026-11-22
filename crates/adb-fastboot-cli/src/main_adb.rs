@@ -88,16 +88,7 @@ fn reconnect_service(target: Option<&str>) -> Result<&'static str, String> {
     }
 }
 
-/// The only compression selection safe on the current V1 SYNC transfer path.
-///
-/// AOSP selects SEND_V2/RECV_V2 codecs only after checking adbd's advertised
-/// `sendrecv_v2*` features. This client does not retain those negotiated
-/// features after connecting, so requesting a codec must fail instead of being
-/// silently downgraded to an uncompressed V1 transfer.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum SyncCompressionOption {
-    None,
-}
+use client::file_sync::SyncCompression as SyncCompressionOption;
 
 fn sync_compression_option(
     algorithm: Option<&str>,
@@ -108,10 +99,12 @@ fn sync_compression_option(
     }
 
     match algorithm {
-        None | Some("none") => Ok(SyncCompressionOption::None),
-        Some("any" | "brotli" | "lz4" | "zstd") => Err(
-            "compression requires sendrecv_v2 feature negotiation, which is unavailable in this client"
-                .to_string(),
+        None if !no_compress => Ok(SyncCompressionOption::Default),
+        None | Some("none") => Ok(SyncCompressionOption::NoCompression),
+        Some("zstd") => Ok(SyncCompressionOption::Zstd),
+        Some("any") => Ok(SyncCompressionOption::Any),
+        Some("brotli" | "lz4") => Err(
+            "this client currently supports only zstd for sendrecv_v2 compression".to_string(),
         ),
         Some(other) => Err(format!("unexpected compression type '{other}'")),
     }
@@ -1473,11 +1466,14 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         Commands::Push { local, remote, sync, algorithm, no_compress } => {
             validate_sync_server_scope(cli.port, cli.transport.as_deref())?;
             let serial = cli.serial.as_deref();
-            let _compression = sync_compression_option(algorithm.as_deref(), *no_compress)?;
+            let compression = sync_compression_option(algorithm.as_deref(), *no_compress)?;
             let result = if cli.d && serial.is_none() {
-                file_sync::push_usb_server(&server_addr, local, remote, *sync)
+                file_sync::push_usb_server(&server_addr, local, remote, *sync, compression)
             } else {
-                file_sync::push_at(serial, local, remote, *sync, &server_addr, cli.port.is_some() || cli.transport.is_some())
+                file_sync::push_at(
+                    serial, local, remote, *sync, &server_addr,
+                    cli.port.is_some() || cli.transport.is_some(), compression,
+                )
             };
             match result {
                 Ok(()) => {}
@@ -1490,11 +1486,14 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         Commands::Pull { remote, local, preserve, algorithm, no_compress } => {
             validate_sync_server_scope(cli.port, cli.transport.as_deref())?;
             let serial = cli.serial.as_deref();
-            let _compression = sync_compression_option(algorithm.as_deref(), *no_compress)?;
+            let compression = sync_compression_option(algorithm.as_deref(), *no_compress)?;
             let result = if cli.d && serial.is_none() {
-                file_sync::pull_usb_server(&server_addr, remote, local, *preserve)
+                file_sync::pull_usb_server(&server_addr, remote, local, *preserve, compression)
             } else {
-                file_sync::pull_at(serial, remote, local, *preserve, &server_addr, cli.port.is_some() || cli.transport.is_some())
+                file_sync::pull_at(
+                    serial, remote, local, *preserve, &server_addr,
+                    cli.port.is_some() || cli.transport.is_some(), compression,
+                )
             };
             match result {
                 Ok(()) => {}
@@ -2829,15 +2828,18 @@ mod tests {
 
     #[test]
     fn sync_compression_accepts_explicit_no_compression() {
-        assert_eq!(sync_compression_option(Some("none"), false).unwrap(), SyncCompressionOption::None);
-        assert_eq!(sync_compression_option(None, true).unwrap(), SyncCompressionOption::None);
+        assert_eq!(sync_compression_option(Some("none"), false).unwrap(), SyncCompressionOption::NoCompression);
+        assert_eq!(sync_compression_option(None, true).unwrap(), SyncCompressionOption::NoCompression);
+        assert_eq!(sync_compression_option(None, false).unwrap(), SyncCompressionOption::Default);
     }
 
     #[test]
-    fn sync_compression_rejects_enabled_codec_without_feature_negotiation() {
-        let error = sync_compression_option(Some("zstd"), false).unwrap_err();
-        assert!(error.contains("sendrecv_v2 feature negotiation"));
-        assert!(error.contains("unavailable"));
+    fn sync_compression_only_accepts_supported_codec_requests() {
+        assert_eq!(sync_compression_option(Some("zstd"), false).unwrap(), SyncCompressionOption::Zstd);
+        assert_eq!(sync_compression_option(Some("any"), false).unwrap(), SyncCompressionOption::Any);
+        for unsupported in ["lz4", "brotli"] {
+            assert!(sync_compression_option(Some(unsupported), false).is_err());
+        }
     }
 
     #[test]
