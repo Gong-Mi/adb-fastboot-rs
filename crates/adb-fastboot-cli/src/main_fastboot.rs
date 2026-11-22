@@ -1,6 +1,6 @@
-use std::fs::File;
-use std::io::Read;
-use std::io::Write;
+use std::fs::{self, File, OpenOptions};
+use std::io::{self, Read, Write};
+use std::path::{Path, PathBuf};
 use std::sync::mpsc;
 use std::thread;
 use std::time::Duration;
@@ -48,48 +48,107 @@ const AVB_FOOTER_SIZE: usize = 64;
 /// The flags field is 32-bit BE at byte offset 120; the LSB is at 123.
 const VBMETA_FLAGS_LSB_OFFSET: usize = 123;
 
+/// Size of the AVB vbmeta image header (AOSP `AVB_VBMETA_IMAGE_HEADER_SIZE`).
+const VBMETA_HEADER_SIZE: usize = 256;
+
 /// Patch vbmeta flags in an image buffer, mirroring AOSP
 /// `fastboot.cpp:SetVbmetaFlags()`.
 ///
-/// Returns a new buffer with the flags patched, or `None` if the image
-/// does not contain a recognisable AVB structure (in which case the
-/// caller should flash the original data unchanged).
-fn patch_vbmeta_flags(data: &[u8], opts: &GlobalOptions) -> Option<Vec<u8>> {
-    if !opts.needs_vbmeta_patch() || data.len() < 256 {
-        return None;
+/// Returns `Ok(Some(new buffer))` with the flags patched, `Ok(None)` when the
+/// image carries no recognizable AVB structure (the caller then flashes the
+/// original bytes), or an error when a footer/vbmeta structure is recognized
+/// but its extents are truncated or overflowing. A recognized-but-corrupt
+/// image must never be silently flashed unmodified.
+///
+/// Layout anchors: `external/avb` `avb_footer.h` (packed 64-byte footer:
+/// major=4, minor=8, original_image_size=12, vbmeta_offset=20, vbmeta_size=28;
+/// bytes 8..16 are NOT an offset) and `avb_vbmeta_image.h` (256-byte header:
+/// required major=4, required minor=8, auth block=12, aux block=20).
+fn patch_vbmeta_flags(data: &[u8], opts: &GlobalOptions) -> Result<Option<Vec<u8>>, String> {
+    if !opts.needs_vbmeta_patch() {
+        return Ok(None);
     }
-
-    // Determine vbmeta offset: either 0 (standalone vbmeta.img) or
-    // read from the AVB footer appended to a boot image.
-    let vbmeta_offset: usize = if data.len() >= AVB_FOOTER_SIZE
-        && &data[data.len() - AVB_FOOTER_SIZE..data.len() - AVB_FOOTER_SIZE + 4] == AVB_FOOTER_MAGIC
-    {
-        // Footer present — read vbmeta_offset (BE u64 at footer + 8).
-        let footer = &data[data.len() - AVB_FOOTER_SIZE..];
-        let off = u64::from_be_bytes(footer[8..16].try_into().ok()?) as usize;
-        off
-    } else {
-        0
+    let error = || "invalid AVB/vbmeta structure: truncated or overflowing field/range".to_string();
+    let read_u32 = |bytes: &[u8], offset: usize| -> Result<u32, String> {
+        let end = offset.checked_add(4).ok_or_else(error)?;
+        let field = bytes.get(offset..end).ok_or_else(error)?;
+        Ok(u32::from_be_bytes(field.try_into().map_err(|_| error())?))
     };
-
-    // Verify AVB_MAGIC at the computed offset.
-    if data.len() < vbmeta_offset + 4 || &data[vbmeta_offset..vbmeta_offset + 4] != AVB_MAGIC {
-        return None;
+    let read_u64 = |bytes: &[u8], offset: usize| -> Result<u64, String> {
+        let end = offset.checked_add(8).ok_or_else(error)?;
+        let field = bytes.get(offset..end).ok_or_else(error)?;
+        Ok(u64::from_be_bytes(field.try_into().map_err(|_| error())?))
+    };
+    let native = |value: u64| usize::try_from(value).map_err(|_| error());
+    let footer_start = data.len().checked_sub(AVB_FOOTER_SIZE);
+    let footer = footer_start.and_then(|start| data.get(start..));
+    let (vbmeta_offset, vbmeta_end) = match footer {
+        Some(footer) if footer.starts_with(AVB_FOOTER_MAGIC) => {
+            if read_u32(footer, 4)? > 1 {
+                return Err("unsupported AVB footer major version".to_string());
+            }
+            let original_size = native(read_u64(footer, 12)?)?;
+            let offset = native(read_u64(footer, 20)?)?;
+            let size = native(read_u64(footer, 28)?)?;
+            let end = offset.checked_add(size).ok_or_else(error)?;
+            let start = footer_start.ok_or_else(error)?;
+            if original_size > offset || size < VBMETA_HEADER_SIZE || end > start {
+                return Err(error());
+            }
+            data.get(offset..end).ok_or_else(error)?;
+            (offset, end)
+        }
+        _ if data.starts_with(AVB_MAGIC) => (0, data.len()),
+        _ => return Ok(None),
+    };
+    let header_end = vbmeta_offset
+        .checked_add(VBMETA_HEADER_SIZE)
+        .ok_or_else(error)?;
+    if header_end > vbmeta_end {
+        return Err(error());
     }
-
-    let flags_byte = vbmeta_offset + VBMETA_FLAGS_LSB_OFFSET;
-    if flags_byte >= data.len() {
-        return None;
+    let header = data.get(vbmeta_offset..header_end).ok_or_else(error)?;
+    if !header.starts_with(AVB_MAGIC) {
+        return Err("invalid AVB/vbmeta structure: footer does not point to AVB0".to_string());
     }
-
+    let auth_size = native(read_u64(header, 12)?)?;
+    let aux_size = native(read_u64(header, 20)?)?;
+    if auth_size % 64 != 0 || aux_size % 64 != 0 {
+        return Err("invalid AVB/vbmeta structure: unaligned auth/aux block".to_string());
+    }
+    let end = header_end
+        .checked_add(auth_size)
+        .and_then(|end| end.checked_add(aux_size))
+        .ok_or_else(error)?;
+    if end > vbmeta_end {
+        return Err(error());
+    }
+    data.get(vbmeta_offset..end).ok_or_else(error)?;
+    for (offset_field, size_field, block_size) in [
+        (32, 40, auth_size), // hash
+        (48, 56, auth_size), // signature
+        (64, 72, aux_size),  // public key
+        (80, 88, aux_size),  // public key metadata
+        (96, 104, aux_size), // descriptors
+    ] {
+        let offset = native(read_u64(header, offset_field)?)?;
+        let size = native(read_u64(header, size_field)?)?;
+        if offset.checked_add(size).ok_or_else(error)? > block_size {
+            return Err(error());
+        }
+    }
+    let flags_byte = vbmeta_offset
+        .checked_add(VBMETA_FLAGS_LSB_OFFSET)
+        .ok_or_else(error)?;
     let mut patched = data.to_vec();
+    let flags = patched.get_mut(flags_byte).ok_or_else(error)?;
     if opts.disable_verity {
-        patched[flags_byte] |= 0x01;
+        *flags |= 0x01;
     }
     if opts.disable_verification {
-        patched[flags_byte] |= 0x02;
+        *flags |= 0x02;
     }
-    Some(patched)
+    Ok(Some(patched))
 }
 
 /// Returns true when `partition` is a vbmeta partition (AOSP
@@ -120,7 +179,10 @@ struct Cli {
 
     /// Use SLOT for slot-suffixed partitions (`all` and `other` require
     /// multi-slot/device discovery and are reserved for orchestration).
-    #[arg(long, global = true, value_parser = parse_slot_value)]
+    /// The global option needs an ID distinct from the `set_active SLOT`
+    /// positional: a shared `slot` ID makes that positional populate the
+    /// global option, so `set-active b` would trip the unconsumed-option gate.
+    #[arg(id = "global_slot", long = "slot", global = true, value_parser = parse_slot_value)]
     slot: Option<String>,
 
     /// Set the active slot after the selected command (`--set-active[=SLOT]`).
@@ -150,6 +212,10 @@ struct Cli {
     /// Verbose output (AOSP --verbose / -v).
     #[arg(short = 'v', long, global = true)]
     verbose: bool,
+
+    /// Replace the DTB when repacking a vendor_boot ramdisk.
+    #[arg(long, global = true, value_name = "DTB")]
+    dtb: Option<PathBuf>,
 
     /// Don't buffer stdout/stderr (AOSP --unbuffered).
     #[arg(long, global = true)]
@@ -241,6 +307,7 @@ enum Commands {
     },
     /// Flash partition with image. If FILE is not specified, looks up ANDROID_PRODUCT_OUT
     /// environment variable (AOSP-style) to find <ANDROID_PRODUCT_OUT>/<partition>.img
+    /// Use vendor_boot:RAMDISK with a replacement fragment file to repack vendor_boot.
     Flash {
         partition: String,
         file: Option<String>,
@@ -309,6 +376,7 @@ enum Commands {
     },
     /// Fetch a partition image to a local file (AOSP fetch PARTITION OUT_FILE).
     /// With no range, queries partition-size and max-fetch-size and fetches in chunks.
+    /// Replaces OUT_FILE only after the complete fetch is acknowledged.
     Fetch {
         partition: String,
         out_file: String,
@@ -339,9 +407,10 @@ enum Commands {
         #[arg(long)]
         partition_type: Option<String>,
     },
-    /// Read staged data from the device into OUT_FILE (sends get_staged)
+    /// Read staged data from the device into OUT_FILE (sends upload).
+    #[command(visible_alias = "get_staged")]
     GetStaged {
-        /// Destination file for the staged bytes.
+        /// Destination for the staged bytes, replaced only on success.
         out_file: String,
     },
     /// Stage data onto the device for a subsequent command (reverse of get_staged).
@@ -559,13 +628,29 @@ fn require_terminal_okay(
 
 fn open_transport(
     usb: bool,
+    serial: Option<&str>,
     addr: &str,
     timeout: Duration,
 ) -> Result<FastbootConnection, Box<dyn std::error::Error>> {
     if usb {
         #[cfg(feature = "usb")]
         {
-            return fastboot_protocol::usb_android::UsbfsFastbootDevice::open_transport()
+            // A network serial cannot name a USB device; refusing is safer
+            // than silently ignoring the address half of the flag pair.
+            if let Some(serial) = serial {
+                if serial.starts_with("tcp:") || serial.starts_with("udp:") {
+                    return Err(format!(
+                        "cannot use network serial '{serial}' with the USB transport; \
+                         pass a device serial or drop --usb"
+                    )
+                    .into());
+                }
+            }
+            // AOSP `open_device()` feeds `-s` into `usb_open()` as a match
+            // predicate and takes the first match. This port refuses
+            // unmatched or ambiguous targets instead of picking a device
+            // (see `UsbfsFastbootDevice::open_selected`).
+            return fastboot_protocol::usb_android::UsbfsFastbootDevice::open_transport_selected(serial)
                 .map(FastbootConnection::Usb)
                 .map_err(|error| {
                     format!("failed to open Fastboot USB transport: {error}").into()
@@ -573,7 +658,7 @@ fn open_transport(
         }
         #[cfg(not(feature = "usb"))]
         {
-            let _ = (addr, timeout);
+            let _ = (serial, addr, timeout);
             return Err("USB support is not enabled; rebuild with `--features usb`".into());
         }
     }
@@ -647,15 +732,10 @@ fn download_and_boot_payload<T: FastbootTransport>(
     transport.send_cmd(&download_cmd)?;
     let dl_resp = transport.recv_response()?;
     match dl_resp {
-        fastboot_protocol::FastbootResponse::Data(expected_len) => {
-            if expected_len != file_size as u32 {
-                eprintln!(
-                    "[fastboot-rs] 错误: 设备请求 {} 字节，但 payload 为 {} 字节",
-                    expected_len, file_size
-                );
-                std::process::exit(1);
-            }
-        }
+        // AOSP `Download` sends the full buffer regardless of the size the
+        // DATA reply advertises; a short transfer is the device's decision
+        // to stop (fastboot_driver.cpp SendBuffer).
+        fastboot_protocol::FastbootResponse::Data(_) => {}
         fastboot_protocol::FastbootResponse::Fail(reason) => {
             eprintln!("[fastboot-rs] download 失败: {}", reason);
             std::process::exit(1);
@@ -687,13 +767,22 @@ fn download_and_boot_payload<T: FastbootTransport>(
     }
     transport.flush()?;
 
-    // Step 3: 读取 payload 发送完成后的 OKAY/FAIL
+    // Step 3: 读取 payload 发送完成后的 OKAY/FAIL。非 OKAY 终态（含 DATA）
+    // 不能当作成功，必须停在下一个命令之前。
     let post_dl_resp = transport.recv_response()?;
-    if let fastboot_protocol::FastbootResponse::Fail(reason) = &post_dl_resp {
-        eprintln!("[fastboot-rs] payload 发送失败: {}", reason);
-        std::process::exit(1);
+    match &post_dl_resp {
+        fastboot_protocol::FastbootResponse::Okay(msg) => {
+            println!("[fastboot-rs] Download 完成: {}", msg);
+        }
+        fastboot_protocol::FastbootResponse::Fail(reason) => {
+            eprintln!("[fastboot-rs] payload 发送失败: {}", reason);
+            std::process::exit(1);
+        }
+        other => {
+            eprintln!("[fastboot-rs] 意外的 download 终态: {:?}", other);
+            std::process::exit(1);
+        }
     }
-    println!("[fastboot-rs] Download 完成: {:?}", post_dl_resp);
 
     // Step 4: 发送 boot 命令
     println!("[fastboot-rs] 发送 boot 命令...");
@@ -740,15 +829,10 @@ fn download_and_flash_payload<T: FastbootTransport>(
     transport.send_cmd(&download_cmd)?;
     let dl_resp = transport.recv_response()?;
     match dl_resp {
-        fastboot_protocol::FastbootResponse::Data(expected_len) => {
-            if expected_len != file_size as u32 {
-                eprintln!(
-                    "[fastboot-rs] 错误: 设备请求 {} 字节，但 payload 为 {} 字节",
-                    expected_len, file_size
-                );
-                std::process::exit(1);
-            }
-        }
+        // AOSP `Download` sends the full buffer regardless of the size the
+        // DATA reply advertises; a short transfer is the device's decision
+        // to stop (fastboot_driver.cpp SendBuffer).
+        fastboot_protocol::FastbootResponse::Data(_) => {}
         fastboot_protocol::FastbootResponse::Fail(reason) => {
             eprintln!("[fastboot-rs] download 失败: {}", reason);
             std::process::exit(1);
@@ -780,13 +864,22 @@ fn download_and_flash_payload<T: FastbootTransport>(
     }
     transport.flush()?;
 
-    // Step 3: 读取 payload 发送完成后的 OKAY/FAIL
+    // Step 3: 读取 payload 发送完成后的 OKAY/FAIL。非 OKAY 终态（含 DATA）
+    // 不能当作成功，必须停在下一个命令之前。
     let post_dl_resp = transport.recv_response()?;
-    if let fastboot_protocol::FastbootResponse::Fail(reason) = &post_dl_resp {
-        eprintln!("[fastboot-rs] payload 发送失败: {}", reason);
-        std::process::exit(1);
+    match &post_dl_resp {
+        fastboot_protocol::FastbootResponse::Okay(msg) => {
+            println!("[fastboot-rs] Download 完成: {}", msg);
+        }
+        fastboot_protocol::FastbootResponse::Fail(reason) => {
+            eprintln!("[fastboot-rs] payload 发送失败: {}", reason);
+            std::process::exit(1);
+        }
+        other => {
+            eprintln!("[fastboot-rs] 意外的 download 终态: {:?}", other);
+            std::process::exit(1);
+        }
     }
-    println!("[fastboot-rs] Download 完成: {:?}", post_dl_resp);
 
     // Step 4: 发送 flash 命令到指定分区
     println!("[fastboot-rs] 发送 flash:{} 命令...", partition);
@@ -818,7 +911,8 @@ fn handle_boot_response(
             std::process::exit(1);
         }
         Ok(other) => {
-            println!("[fastboot-rs] Boot 响应: {:?}", other);
+            eprintln!("[fastboot-rs] 错误: 意外的 boot 终态: {:?}", other);
+            std::process::exit(1);
         }
         Err(e) => {
             eprintln!(
@@ -949,6 +1043,73 @@ fn resolve_wire_partition<T: FastbootTransport>(
     })
 }
 
+/// Receive into a sibling of the destination. Until the final rename, the
+/// output path is never opened for writing, even when it already exists.
+struct PendingOutput {
+    destination: PathBuf,
+    staging: PathBuf,
+    file: File,
+    published: bool,
+}
+
+impl PendingOutput {
+    fn new(destination: &Path) -> io::Result<Self> {
+        Self::check_destination(destination)?;
+        let parent = destination.parent().filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or(Path::new("."));
+        let mut options = OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
+        }
+        for sequence in 0..128 {
+            let staging = parent.join(format!(".fastboot-receive-{}-{sequence}.tmp", std::process::id()));
+            if staging.file_name() == destination.file_name() {
+                continue;
+            }
+            match options.open(&staging) {
+                Ok(file) => return Ok(Self {
+                    destination: destination.to_owned(),
+                    staging,
+                    file,
+                    published: false,
+                }),
+                Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
+                Err(e) => return Err(e),
+            }
+        }
+        Err(io::Error::new(io::ErrorKind::AlreadyExists, "no free fastboot staging filename"))
+    }
+
+    fn check_destination(destination: &Path) -> io::Result<()> {
+        match fs::symlink_metadata(destination) {
+            Ok(metadata) if metadata.is_file() => Ok(()),
+            Err(e) if e.kind() == io::ErrorKind::NotFound && destination.file_name().is_some() => Ok(()),
+            Err(e) => Err(e),
+            Ok(_) => Err(io::Error::new(io::ErrorKind::InvalidInput,
+                format!("output '{}' must be a regular file", destination.display()))),
+        }
+    }
+
+    fn publish(mut self) -> io::Result<()> {
+        self.file.sync_all()?;
+        Self::check_destination(&self.destination)?;
+        fs::rename(&self.staging, &self.destination)?;
+        self.published = true;
+        Ok(())
+    }
+}
+
+impl Drop for PendingOutput {
+    fn drop(&mut self) {
+        if !self.published {
+            let _ = fs::remove_file(&self.staging);
+        }
+    }
+}
+
 fn fetch_to_file(
     transport: &mut FastbootConnection,
     partition: &str,
@@ -960,112 +1121,129 @@ fn fetch_to_file(
     if size.is_some() && offset.is_none() {
         return Err("fetch size requires an offset".into());
     }
-    // AOSP `do_for_partitions()` resolves has-slot/current-slot before any
-    // sizing query: `partition-size:boot` does not exist on a slotted device.
+    if let (Some(start), Some(length)) = (offset, size) {
+        start.checked_add(length).ok_or("fetch range overflows u64")?;
+    }
+    // AOSP do_for_partitions resolves the slot before sizing the image.
     let partition = resolve_wire_partition(transport, partition, slot)?;
-    let max_fetch_size = parse_max_download_size(&getvar_value(transport, "max-fetch-size")?)
-        .ok_or("device returned an invalid max-fetch-size")? as u64;
-    if max_fetch_size == 0 {
-        return Err("device returned zero max-fetch-size".into());
+    let max_fetch_size = max_fetch_size(transport)?;
+
+    if let (Some(offset), None) = (offset, size) {
+        let mut output = PendingOutput::new(Path::new(out_file))?;
+        let command = fastboot_protocol::fetch(&partition, Some(offset), None);
+        transport.send_cmd(&command)?;
+        let data_size = recv_data_size(transport, "fetch")?;
+        if data_size > max_fetch_size {
+            return Err(format!("fetch returned {data_size} bytes, exceeding max-fetch-size {max_fetch_size}").into());
+        }
+        offset.checked_add(data_size).ok_or("fetch range overflows u64")?;
+        let response = receive_payload(transport, &mut output.file, data_size)?;
+        output.publish()?;
+        return Ok(response);
     }
 
-    let (start, total) = match (offset, size) {
+    let (offset, size) = match (offset, size) {
         (Some(offset), Some(size)) => (offset, size),
-        (Some(offset), None) => (offset, max_fetch_size),
-        (None, None) => {
-            let partition_size = parse_max_download_size(&getvar_value(
-                transport,
-                &format!("partition-size:{partition}"),
-            )?)
-            .ok_or("device returned an invalid partition-size")? as u64;
-            (0, partition_size)
-        }
+        (None, None) => (0, fetch_partition_size(transport, &partition)?),
         _ => unreachable!(),
     };
-    if total == 0 {
+    if size == 0 {
         return Err("fetch range has zero size".into());
     }
 
-    let mut output = File::create(out_file)?;
-    if let (Some(offset), None) = (offset, size) {
-        let command = fastboot_protocol::fetch(&partition, Some(offset), None);
-        transport.send_cmd(&command)?;
-        let data_size = match recv_data_response(transport, "fetch")? {
-            fastboot_protocol::FastbootResponse::Data(size) if size > 0 => size as usize,
-            fastboot_protocol::FastbootResponse::Data(_) => return Err("fetch returned zero bytes".into()),
-            _ => unreachable!("recv_data_response only returns DATA"),
-        };
-        let mut remaining = data_size;
-        let mut buffer = [0u8; 1024 * 1024];
-        while remaining > 0 {
-            let read_size = remaining.min(buffer.len());
-            transport.read_exact(&mut buffer[..read_size])?;
-            output.write_all(&buffer[..read_size])?;
-            remaining -= read_size;
-        }
-        output.sync_data()?;
-        let response = transport.recv_response()?;
-        require_terminal_okay(&response)?;
-        return Ok(response);
+    let mut output = PendingOutput::new(Path::new(out_file))?;
+    let response = fetch_range(transport, &partition, &mut output.file, offset, size, max_fetch_size)?;
+    output.publish()?;
+    Ok(response)
+}
+
+fn max_fetch_size(transport: &mut FastbootConnection) -> Result<u64, Box<dyn std::error::Error>> {
+    let size = parse_max_download_size(&getvar_value(transport, "max-fetch-size")?)
+        .ok_or("device returned an invalid max-fetch-size")? as u64;
+    if size == 0 {
+        return Err("device returned zero max-fetch-size".into());
     }
-    let mut current_offset = start;
-    let mut remaining = total;
+    // DATA carries an eight-digit size, regardless of the partition size.
+    Ok(size.min(u64::from(u32::MAX)))
+}
+
+fn fetch_partition_size(
+    transport: &mut FastbootConnection,
+    partition: &str,
+) -> Result<u64, Box<dyn std::error::Error>> {
+    parse_max_download_size(&getvar_value(transport, &format!("partition-size:{partition}"))?)
+        .map(|size| size as u64)
+        .ok_or_else(|| "device returned an invalid partition-size".into())
+}
+
+fn fetch_range(
+    transport: &mut FastbootConnection,
+    partition: &str,
+    output: &mut impl Write,
+    mut offset: u64,
+    mut remaining: u64,
+    chunk_limit: u64,
+) -> Result<fastboot_protocol::FastbootResponse, Box<dyn std::error::Error>> {
     let mut final_response = fastboot_protocol::FastbootResponse::Okay(String::new());
     while remaining > 0 {
-        let chunk_size = remaining.min(max_fetch_size);
-        let command = fastboot_protocol::fetch(&partition, Some(current_offset), Some(chunk_size));
+        let chunk_size = remaining.min(chunk_limit);
+        let command = fastboot_protocol::fetch(partition, Some(offset), Some(chunk_size));
         transport.send_cmd(&command)?;
-        let response = recv_data_response(transport, "fetch")?;
-        let data_size = match response {
-            fastboot_protocol::FastbootResponse::Data(size) if size > 0 => size as u64,
-            fastboot_protocol::FastbootResponse::Data(_) => return Err("fetch returned zero bytes".into()),
-            _ => unreachable!("recv_data_response only returns DATA"),
-        };
-        if data_size > chunk_size {
-            return Err(format!("fetch returned {data_size} bytes, requested {chunk_size}").into());
-        }
-        let mut left = data_size as usize;
-        let mut buffer = [0u8; 1024 * 1024];
-        while left > 0 {
-            let read_size = left.min(buffer.len());
-            transport.read_exact(&mut buffer[..read_size])?;
-            output.write_all(&buffer[..read_size])?;
-            left -= read_size;
-        }
-        output.sync_data()?;
-        final_response = transport.recv_response()?;
-        require_terminal_okay(&final_response)?;
+        let data_size = recv_data_size(transport, "fetch")?;
         if data_size != chunk_size {
             return Err(format!("fetch returned {data_size} bytes, requested {chunk_size}").into());
         }
-        current_offset += chunk_size;
+        final_response = receive_payload(transport, output, data_size)?;
+        offset += chunk_size;
         remaining -= chunk_size;
     }
     Ok(final_response)
 }
 
-/// Read the DATA status for commands whose response is followed by a byte payload.
-/// AOSP FastBootDriver::RunAndReadBuffer accepts INFO/TEXT packets before DATA and
-/// then reads exactly the advertised number of bytes. Keep that framing separate from
-/// the payload consumer so fetch and get_staged cannot accidentally treat INFO as DATA.
-fn recv_data_response(
+/// Both upload and fetch first require DATA, not a bare OKAY. INFO/TEXT
+/// remain status messages; the announced byte span is opaque payload.
+fn recv_data_size(
     transport: &mut FastbootConnection,
     operation: &str,
-) -> Result<fastboot_protocol::FastbootResponse, Box<dyn std::error::Error>> {
+) -> Result<u64, Box<dyn std::error::Error>> {
     let mut info_logs = Vec::new();
     let response = transport.recv_response_with_info(&mut info_logs)?;
     for info in info_logs {
         println!("[fastboot-rs] INFO {}", info);
     }
     match response {
-        fastboot_protocol::FastbootResponse::Data(size) => {
-            Ok(fastboot_protocol::FastbootResponse::Data(size))
-        }
+        fastboot_protocol::FastbootResponse::Data(size) if size > 0 => Ok(u64::from(size)),
+        fastboot_protocol::FastbootResponse::Data(_) => Err(format!("{operation} returned zero bytes").into()),
         fastboot_protocol::FastbootResponse::Fail(reason) => {
             Err(format!("{operation} failed: {reason}").into())
         }
         other => Err(format!("unexpected {operation} response: {other:?}").into()),
     }
+}
+
+fn receive_payload(
+    transport: &mut FastbootConnection,
+    output: &mut impl Write,
+    size: u64,
+) -> Result<fastboot_protocol::FastbootResponse, Box<dyn std::error::Error>> {
+    // Keep USB reads large enough for the backend's bulk cap without putting
+    // a MiB array on the stack or allocating the entire advertised payload.
+    let mut buffer = vec![0u8; size.min(1024 * 1024) as usize];
+    let mut remaining = size;
+    while remaining > 0 {
+        let count = remaining.min(buffer.len() as u64) as usize;
+        if let Err(e) = transport.read_exact(&mut buffer[..count]) {
+            return if e.kind() == io::ErrorKind::UnexpectedEof {
+                Err(format!("truncated payload: {e}").into())
+            } else {
+                Err(e.into())
+            };
+        }
+        output.write_all(&buffer[..count])?;
+        remaining -= count as u64;
+    }
+    recv_and_print_info(transport)
+        .map_err(|error| format!("failed to receive terminal status: {error}").into())
 }
 
 fn recv_and_print_info(
@@ -1218,10 +1396,11 @@ fn wait_for_disconnect(transport: FastbootConnection, timeout: Duration) -> bool
 
 fn run_reboot(
     use_usb: bool,
+    serial: Option<&str>,
     addr: &str,
     target: Option<&str>,
 ) -> Result<(), Box<dyn std::error::Error>> {
-    let mut transport = open_transport(use_usb, addr, Duration::from_secs(3))?;
+    let mut transport = open_transport(use_usb, serial, addr, Duration::from_secs(3))?;
     let cmd = fastboot_protocol::reboot(target);
     transport.send_cmd(&cmd)?;
 
@@ -1247,129 +1426,110 @@ fn run_reboot(
     Ok(())
 }
 
-/// 解析 android-info.txt，检查设备兼容性。
-///
-/// 兼容 AOSP CheckRequirements() 逻辑：
-/// - `require board=<board>`  → getvar:product 检查
-/// - `require version-*=<val>` → getvar 检查对应变量
-/// - `require partition-exists=<name>` → getvar:has-slot:<name> 检查
-/// - `require force=<val>` → 始终要求 force_flash
-/// - 行首 `require` 后的 `inverse` 标签反转检查
-/// - 不支持的行打印警告并跳过
+fn update_getvar<T: FastbootTransport>(
+    transport: &mut T,
+    variable: &str,
+) -> Result<String, Box<dyn std::error::Error>> {
+    transport.send_cmd(&format!("getvar:{variable}"))?;
+    let response = transport.recv_response()?;
+    require_terminal_okay(&response).map_err(|error| format!("getvar:{variable}: {error}"))?;
+    match response {
+        fastboot_protocol::FastbootResponse::Okay(value) => Ok(value),
+        _ => unreachable!("terminal OKAY was checked"),
+    }
+}
+
+/// Check the supported android-info grammar before planning any writes.
+/// AOSP require/reject, board alias, product guards, alternatives and trailing
+/// wildcard are supported; legacy `require inverse`/`or` remain accepted.
+/// Unsupported/malformed lines fail closed instead of silently removing a gate.
 fn check_android_info<T: FastbootTransport>(
     transport: &mut T,
     data: &str,
-) -> Result<(), Box<dyn std::error::Error>> {
-    for line in data.lines() {
-        let line = line.trim();
+) -> Result<std::collections::HashSet<String>, Box<dyn std::error::Error>> {
+    let mut requirements = Vec::new();
+    for line in data.lines().map(str::trim) {
         if line.is_empty() || line.starts_with('#') {
             continue;
         }
-
-        // 格式: require [inverse] <name>=<value> [or <value2>...]
-        let parts: Vec<&str> = line.split_whitespace().collect();
-        if parts.len() < 2 || parts[0] != "require" {
-            eprintln!("[fastboot-rs] android-info.txt 语法警告: {line}");
-            continue;
+        let (mut left, right) = line
+            .split_once('=')
+            .ok_or_else(|| format!("unsupported android-info.txt requirement: {line}"))?;
+        left = left.trim();
+        let mut invert = false;
+        let mut product = None;
+        if let Some(rest) = left.strip_prefix("require-for-product:") {
+            let (guard, variable) = rest
+                .trim()
+                .split_once(char::is_whitespace)
+                .ok_or_else(|| format!("malformed product requirement: {line}"))?;
+            product = Some(guard.to_string());
+            left = variable.trim();
+        } else if let Some(rest) = left.strip_prefix("require inverse ") {
+            invert = true;
+            left = rest.trim();
+        } else if let Some(rest) = left.strip_prefix("require ") {
+            left = rest.trim();
+        } else if let Some(rest) = left.strip_prefix("reject ") {
+            invert = true;
+            left = rest.trim();
         }
-
-        let mut idx = 1;
-        let invert = parts.len() > 2 && parts[1] == "inverse";
-        if invert {
-            idx += 1;
+        if left.is_empty() || left.chars().any(char::is_whitespace) || left == "force" {
+            return Err(format!("unsupported android-info.txt requirement: {line}").into());
         }
-
-        if idx >= parts.len() {
-            eprintln!("[fastboot-rs] android-info.txt 语法警告: {line}");
-            continue;
+        let options: Vec<String> = right
+            .replace(" or ", "|")
+            .split('|')
+            .map(|value| value.trim().to_string())
+            .collect();
+        if options.iter().any(String::is_empty) {
+            return Err(format!("empty android-info.txt requirement value: {line}").into());
         }
+        let variable = if left == "board" { "product" } else { left };
+        requirements.push((variable.to_string(), options, invert, product));
+    }
 
-        let kv = parts[idx];
-        if let Some(eq_pos) = kv.find('=') {
-            let var = &kv[..eq_pos];
-            let expected = &kv[eq_pos + 1..];
-
-            // 解析额外的可选值: ["or val2", "or val3", ...]
-            let mut options = vec![expected];
-            let mut i = idx + 1;
-            while i < parts.len() {
-                if parts[i] == "or" && i + 1 < parts.len() {
-                    options.push(parts[i + 1]);
-                    i += 2;
-                } else {
-                    break;
-                }
+    let mut required_images = std::collections::HashSet::new();
+    for (variable, options, invert, product) in requirements {
+        if let Some(product) = product {
+            if update_getvar(transport, "product")? != product {
+                continue; // explicit product guard, not a failed mandatory query
             }
-
-            match var {
-                "partition-exists" => {
-                    // 检查分区是否存在
-                    let query = format!("getvar:has-slot:{}", options[0]);
-                    if transport.send_cmd(&query).is_ok() {
-                        if let Ok(resp) = transport.recv_response() {
-                            match resp {
-                                fastboot_protocol::FastbootResponse::Okay(val) => {
-                                    if val != "yes" && val != "no" {
-                                        eprintln!(
-                                            "[fastboot-rs] 错误: 设备缺少所需分区 '{}'",
-                                            options[0]
-                                        );
-                                        std::process::exit(1);
-                                    }
-                                }
-                                _ => {
-                                    eprintln!(
-                                        "[fastboot-rs] 错误: 设备缺少所需分区 '{}'",
-                                        options[0]
-                                    );
-                                    std::process::exit(1);
-                                }
-                            }
-                        }
-                    }
-                }
-                other => {
-                    // getvar:other 并检查值
-                    let query = format!("getvar:{other}");
-                    if let Err(e) = transport.send_cmd(&query) {
-                        eprintln!("[fastboot-rs] 警告: 无法获取变量 '{other}': {e}");
-                        continue;
-                    }
-                    let actual = match transport.recv_response() {
-                        Ok(fastboot_protocol::FastbootResponse::Okay(val)) => val,
-                        Ok(fastboot_protocol::FastbootResponse::Fail(reason)) => {
-                            eprintln!("[fastboot-rs] getvar:{other} FAILED: {reason}");
-                            String::new()
-                        }
-                        _ => {
-                            eprintln!("[fastboot-rs] 警告: 无法获取变量 '{other}'");
-                            continue;
-                        }
-                    };
-
-                    let met = options.iter().any(|opt| actual.trim() == *opt);
-                    if invert {
-                        if met {
-                            eprintln!(
-                                "[fastboot-rs] 错误: 设备 {other} 是 '{actual}'，但 update 要求不是 {}",
-                                options.join(" 或 ")
-                            );
-                            std::process::exit(1);
-                        }
-                    } else if !met {
-                        eprintln!(
-                            "[fastboot-rs] 错误: 设备 {other} 是 '{actual}'，但 update 要求 {}",
-                            options.join(" 或 ")
-                        );
-                        std::process::exit(1);
-                    }
-                }
+        }
+        if variable == "partition-exists" {
+            if invert
+                || options.len() != 1
+                || !AOSP_IMAGES.iter().any(|entry| entry.0 == options[0])
+            {
+                return Err(format!(
+                    "unsupported required partition: {}",
+                    options.join("|")
+                )
+                .into());
             }
+            let has_slot = update_getvar(transport, &format!("has-slot:{}", options[0]))?;
+            if has_slot != "yes" && has_slot != "no" {
+                return Err(format!("device lacks required partition: {}", options[0]).into());
+            }
+            required_images.insert(options[0].clone());
         } else {
-            eprintln!("[fastboot-rs] android-info.txt 语法警告: {line}");
+            let actual = update_getvar(transport, &variable)?;
+            let matches = options.iter().any(|option| {
+                option
+                    .strip_suffix('*')
+                    .map_or(actual.trim() == option, |prefix| {
+                        actual.trim().starts_with(prefix)
+                    })
+            });
+            if matches == invert {
+                return Err(format!(
+                    "android-info.txt requirement not met: {variable}={actual}"
+                )
+                .into());
+            }
         }
     }
-    Ok(())
+    Ok(required_images)
 }
 
 /// AOSP 兼容的分区镜像列表及刷写顺序。
@@ -1403,11 +1563,439 @@ const AOSP_IMAGES: &[(&str, &str, bool)] = &[
     ("cache",          "cache.img",          true),
 ];
 
-/// 执行 fastboot update：解析 update.zip，刷写所有分区镜像。
+mod update_zip_identity {
+    use std::io::{Read, Seek, SeekFrom};
+
+    #[derive(Debug)]
+    pub(super) struct Directory {
+        pub(super) entries: u64,
+        pub(super) start: u64,
+        pub(super) offset: u64,
+    }
+    fn invalid(message: &str) -> std::io::Error {
+        std::io::Error::new(std::io::ErrorKind::InvalidData, message)
+    }
+    fn u16_at(bytes: &[u8], at: usize) -> u16 {
+        u16::from_le_bytes(bytes[at..at + 2].try_into().unwrap())
+    }
+    fn u32_at(bytes: &[u8], at: usize) -> u32 {
+        u32::from_le_bytes(bytes[at..at + 4].try_into().unwrap())
+    }
+    fn u64_at(bytes: &[u8], at: usize) -> u64 {
+        u64::from_le_bytes(bytes[at..at + 8].try_into().unwrap())
+    }
+    fn read_at<R: Read + Seek>(reader: &mut R, at: u64, length: usize) -> std::io::Result<Vec<u8>> {
+        reader.seek(SeekFrom::Start(at))?;
+        let mut bytes = vec![0; length];
+        reader.read_exact(&mut bytes)?;
+        Ok(bytes)
+    }
+    fn add(a: u64, b: u64) -> std::io::Result<u64> {
+        a.checked_add(b)
+            .ok_or_else(|| invalid("metadata offset overflow"))
+    }
+    fn sub(a: u64, b: u64) -> std::io::Result<u64> {
+        a.checked_sub(b)
+            .ok_or_else(|| invalid("invalid metadata boundary/offset"))
+    }
+    // Also reject malformed TLVs which zip 2.4.2 can silently ignore on Io errors.
+    fn extra_fields(extra: &[u8]) -> std::io::Result<Option<&[u8]>> {
+        let mut at = 0;
+        let mut zip64 = None;
+        let mut unicode = false;
+        while at < extra.len() {
+            if extra.len() - at < 4 {
+                return Err(invalid("truncated extra-field header"));
+            }
+            let tag = u16_at(extra, at);
+            let end = at + 4 + u16_at(extra, at + 2) as usize;
+            if end > extra.len() {
+                return Err(invalid("extra-field exceeds entry boundary"));
+            }
+            if tag == 1 {
+                if zip64.is_some() {
+                    return Err(invalid("ambiguous ZIP64 extra field"));
+                }
+                zip64 = Some(&extra[at + 4..end]);
+            } else if tag == 0x7075 {
+                if unicode || end - at < 9 {
+                    return Err(invalid("ambiguous/truncated Unicode Path field"));
+                }
+                unicode = true;
+            }
+            at = end;
+        }
+        Ok(zip64)
+    }
+    fn zip64_value(extra: Option<&[u8]>, at: &mut usize, width: usize) -> std::io::Result<u64> {
+        let extra = extra.ok_or_else(|| invalid("missing ZIP64 entry metadata"))?;
+        if extra.len().saturating_sub(*at) < width {
+            return Err(invalid("truncated ZIP64 entry metadata"));
+        }
+        let value = if width == 8 {
+            u64_at(extra, *at)
+        } else {
+            u32_at(extra, *at) as u64
+        };
+        *at += width;
+        Ok(value)
+    }
+
+    /// Supported update containers: single-disk ZIP/ZIP64 with a plain central
+    /// directory ending immediately at the footer; comments and SFX prefixes.
+    /// Fail closed on trailing junk, ambiguous EOCD, split/encrypted directories,
+    /// digital-signature/archive-extra records, >100000 entries/>64MiB CD, or
+    /// >1MiB ZIP64 extensible sector. These are explicit update safety limits.
+    pub(super) fn scan<R: Read + Seek>(reader: &mut R) -> std::io::Result<Directory> {
+        let file_len = reader.seek(SeekFrom::End(0))?;
+        let tail_start = file_len.saturating_sub(22 + u16::MAX as u64);
+        let tail = read_at(reader, tail_start, (file_len - tail_start) as usize)?;
+        let mut ends = (0..tail.len().saturating_sub(21)).filter(|&at| {
+            u32_at(&tail, at) == 0x06054b50
+                && at + 22 + u16_at(&tail, at + 20) as usize == tail.len()
+        });
+        let at = ends
+            .next()
+            .ok_or_else(|| invalid("missing terminal EOCD (trailing/truncated data)"))?;
+        if ends.next().is_some() {
+            return Err(invalid("ambiguous terminal EOCD"));
+        }
+        let eocd_at = tail_start + at as u64;
+        let eocd = &tail[at..at + 22];
+        if u16_at(eocd, 4) != 0 || u16_at(eocd, 6) != 0 {
+            return Err(invalid("multi-disk ZIP is unsupported"));
+        }
+        let count_disk = u16_at(eocd, 8);
+        let count = u16_at(eocd, 10);
+        let size32 = u32_at(eocd, 12);
+        let offset32 = u32_at(eocd, 16);
+        let locator = if eocd_at >= 20 {
+            read_at(reader, eocd_at - 20, 20)?
+        } else {
+            vec![]
+        };
+        let has64 = locator.len() == 20 && u32_at(&locator, 0) == 0x07064b50;
+        let needs64 = count_disk == u16::MAX
+            || count == u16::MAX
+            || size32 == u32::MAX
+            || offset32 == u32::MAX;
+        if needs64 && !has64 {
+            return Err(invalid("missing ZIP64 locator"));
+        }
+        let (entries, size, relative, footer_at, offset) = if has64 {
+            if u32_at(&locator, 4) != 0 || u32_at(&locator, 16) != 1 {
+                return Err(invalid("invalid ZIP64 locator disk metadata"));
+            }
+            let locator_at = eocd_at - 20;
+            // Bounded search handles ZIP64 SFX with relative locator offsets and
+            // variable-sized extensible sectors; never an unbounded payload scan.
+            let search_at = locator_at.saturating_sub(56 + 1024 * 1024);
+            let search = read_at(reader, search_at, (locator_at - search_at) as usize)?;
+            let mut candidates = (0..search.len().saturating_sub(55)).filter(|&p| {
+                u32_at(&search, p) == 0x06064b50
+                    && u64_at(&search, p + 4) >= 44
+                    && (p as u64)
+                        .checked_add(12)
+                        .and_then(|n| n.checked_add(u64_at(&search, p + 4)))
+                        == Some(search.len() as u64)
+            });
+            let p = candidates
+                .next()
+                .ok_or_else(|| invalid("invalid/oversized ZIP64 end record"))?;
+            if candidates.next().is_some() {
+                return Err(invalid("ambiguous ZIP64 end record"));
+            }
+            let end64 = &search[p..p + 56];
+            // APPNOTE 4.3.14.3-4: extensible-sector blocks have a two-byte
+            // header ID and four-byte data size, not ordinary extra-field TLVs.
+            let mut extension = p + 56;
+            while extension < search.len() {
+                if search.len() - extension < 6 {
+                    return Err(invalid("truncated ZIP64 extensible-sector header"));
+                }
+                let length = u32_at(&search, extension + 2) as u64;
+                let end = add((extension + 6) as u64, length)?;
+                if end > search.len() as u64 {
+                    return Err(invalid("ZIP64 extensible-sector exceeds record boundary"));
+                }
+                extension = end as usize;
+            }
+            let end64_at = search_at + p as u64;
+            if u32_at(end64, 16) != 0
+                || u32_at(end64, 20) != 0
+                || u64_at(end64, 24) != u64_at(end64, 32)
+            {
+                return Err(invalid("invalid ZIP64 disk/count metadata"));
+            }
+            let entries = u64_at(end64, 32);
+            let size = u64_at(end64, 40);
+            let relative = u64_at(end64, 48);
+            for (small, sentinel, large) in [
+                (count_disk as u64, u16::MAX as u64, entries),
+                (count as u64, u16::MAX as u64, entries),
+                (size32 as u64, u32::MAX as u64, size),
+                (offset32 as u64, u32::MAX as u64, relative),
+            ] {
+                if small != sentinel && small != large {
+                    return Err(invalid("contradictory ZIP32/ZIP64 metadata"));
+                }
+            }
+            let offset = sub(end64_at, u64_at(&locator, 8))?;
+            (entries, size, relative, end64_at, offset)
+        } else {
+            if count != count_disk {
+                return Err(invalid("inconsistent EOCD entry counts"));
+            }
+            let offset = sub(sub(eocd_at, size32 as u64)?, offset32 as u64)?;
+            (
+                count as u64,
+                size32 as u64,
+                offset32 as u64,
+                eocd_at,
+                offset,
+            )
+        };
+        if entries > 100_000 || size > 64 * 1024 * 1024 || entries > size / 46 {
+            return Err(invalid(
+                "oversized/inconsistent central directory count/size",
+            ));
+        }
+        let start = add(offset, relative)?;
+        if add(start, size)? != footer_at {
+            return Err(invalid("central directory boundary disagrees with footer"));
+        }
+        let mut position = start;
+        let mut actual = 0u64;
+        while position < footer_at {
+            if footer_at - position < 46 {
+                return Err(invalid("truncated central-directory header"));
+            }
+            let header = read_at(reader, position, 46)?;
+            if u32_at(&header, 0) != 0x02014b50 {
+                return Err(invalid("invalid/unsupported central-directory record"));
+            }
+            let name_len = u16_at(&header, 28) as usize;
+            let extra_len = u16_at(&header, 30) as usize;
+            let comment_len = u16_at(&header, 32) as usize;
+            let end = add(position, (46 + name_len + extra_len + comment_len) as u64)?;
+            if end > footer_at {
+                return Err(invalid("entry exceeds central-directory boundary"));
+            }
+            let fields = read_at(reader, position + 46, name_len + extra_len)?;
+            let name = &fields[..name_len];
+            if name.is_empty() || name.contains(&0) {
+                return Err(invalid("invalid entry name"));
+            }
+            let flags = u16_at(&header, 8);
+            if flags & (1 << 11) != 0 && std::str::from_utf8(name).is_err() {
+                return Err(invalid("invalid UTF-8 entry name"));
+            }
+            let extra = extra_fields(&fields[name_len..])?;
+            let mut extra_at = 0;
+            let unpacked = u32_at(&header, 24);
+            if unpacked == u32::MAX {
+                zip64_value(extra, &mut extra_at, 8)?;
+            }
+            let packed = u32_at(&header, 20);
+            let packed = if packed == u32::MAX {
+                zip64_value(extra, &mut extra_at, 8)?
+            } else {
+                packed as u64
+            };
+            let local = u32_at(&header, 42);
+            let local = if local == u32::MAX {
+                zip64_value(extra, &mut extra_at, 8)?
+            } else {
+                local as u64
+            };
+            let disk = u16_at(&header, 34);
+            let disk = if disk == u16::MAX {
+                zip64_value(extra, &mut extra_at, 4)?
+            } else {
+                disk as u64
+            };
+            if disk != 0 {
+                return Err(invalid("multi-disk entry is unsupported"));
+            }
+            let local_at = add(offset, local)?;
+            if add(local_at, 30)? > start {
+                return Err(invalid("local header overlaps central directory"));
+            }
+            let local_header = read_at(reader, local_at, 30)?;
+            if u32_at(&local_header, 0) != 0x04034b50
+                || u16_at(&local_header, 6) != flags
+                || u16_at(&local_header, 8) != u16_at(&header, 10)
+            {
+                return Err(invalid("local/central header identity mismatch"));
+            }
+            let local_name_len = u16_at(&local_header, 26) as usize;
+            let local_extra_len = u16_at(&local_header, 28) as usize;
+            let data_at = add(local_at, (30 + local_name_len + local_extra_len) as u64)?;
+            if add(data_at, packed)? > start {
+                return Err(invalid("entry payload overlaps central directory"));
+            }
+            let local_fields = read_at(reader, local_at + 30, local_name_len + local_extra_len)?;
+            if &local_fields[..local_name_len] != name {
+                return Err(invalid("local/central entry name mismatch"));
+            }
+            extra_fields(&local_fields[local_name_len..])?;
+            position = end;
+            actual += 1;
+        }
+        if actual != entries {
+            return Err(invalid("raw central-directory count disagrees with footer"));
+        }
+        Ok(Directory {
+            entries: actual,
+            start,
+            offset,
+        })
+    }
+}
+
+fn open_update_zip(mut file: File) -> Result<ZipArchive<File>, Box<dyn std::error::Error>> {
+    let directory = update_zip_identity::scan(&mut file)
+        .map_err(|error| format!("update ZIP identity: {error}"))?;
+    let archive = ZipArchive::with_config(
+        zip::read::Config {
+            archive_offset: zip::read::ArchiveOffset::Known(directory.offset),
+        },
+        file,
+    )
+    .map_err(|error| format!("update ZIP identity: {error}"))?;
+    if archive.offset() != directory.offset || archive.central_directory_start() != directory.start
+    {
+        return Err("update ZIP identity: library/raw directory disagreement".into());
+    }
+    // This is not len() alone as a uniqueness oracle: raw records were scanned
+    // BEFORE the library's effective-name IndexMap was constructed. Any decoded
+    // collision (CP437/UTF-8/Unicode Path included) necessarily shrinks the map.
+    if archive.len() as u64 != directory.entries {
+        return Err("update ZIP identity: duplicate effective update ZIP entry".into());
+    }
+    Ok(archive)
+}
+
+struct UpdateImage {
+    partition: &'static str,
+    image_name: &'static str,
+    wire_partition: String,
+    size: u64,
+    // Freeze the exact converted bytes; never repeat a fallible vbmeta transform
+    // after an earlier image has been flashed. Only selected transforms are kept.
+    prepared_data: Option<Vec<u8>>,
+}
+
+/// Freeze required-image presence/readability and every partition/slot decision
+/// before the first download. Only one entry is decompressed at a time.
+fn prepare_update_images<T: FastbootTransport>(
+    transport: &mut T,
+    archive: &mut ZipArchive<File>,
+    required: &std::collections::HashSet<String>,
+    slot: &fastboot_protocol::SlotSelection,
+    max_download_size: Option<usize>,
+    gopts: &GlobalOptions,
+) -> Result<Vec<UpdateImage>, Box<dyn std::error::Error>> {
+    let mut names = std::collections::HashSet::new();
+    for name in archive.file_names() {
+        if !names.insert(name.to_string()) {
+            return Err(format!("duplicate update ZIP entry: {name}").into());
+        }
+    }
+    let mut images = Vec::new();
+    for &(partition, image_name, optional) in AOSP_IMAGES {
+        if !names.contains(image_name) {
+            if !optional || required.contains(partition) {
+                return Err(
+                    format!("required image '{image_name}' missing from update ZIP").into(),
+                );
+            }
+            continue;
+        }
+        let mut entry = archive.by_name(image_name)?;
+        let size = entry.size();
+        if size == 0 || size > u32::MAX as u64 || entry.is_dir() {
+            return Err(format!("invalid update image '{image_name}' size: {size}").into());
+        }
+        // Read to EOF now: CRC, sparse parsing, or split-planning errors in a
+        // later image must not be discovered after an earlier partition write.
+        // The temporary buffer is released for each entry, not retained for the ZIP.
+        let mut data = Vec::new();
+        entry.read_to_end(&mut data)?;
+        if data.len() as u64 != size {
+            return Err(format!("truncated update image '{image_name}'").into());
+        }
+        let freeze_data = is_vbmeta_partition(partition) && gopts.needs_vbmeta_patch();
+        if freeze_data {
+            if let Some(patched) = patch_vbmeta_flags(&data, gopts)
+                .map_err(|error| format!("update image '{image_name}': {error}"))?
+            {
+                data = patched;
+            }
+        }
+        let sparse = if data.starts_with(&fastboot_protocol::SPARSE_HEADER_MAGIC.to_le_bytes()) {
+            Some(fastboot_protocol::SparseFile::from_bytes(&data)?)
+        } else {
+            None
+        };
+        if let Some(limit) = max_download_size.filter(|limit| *limit > 0 && size > *limit as u64) {
+            let sparse =
+                sparse.unwrap_or_else(|| fastboot_protocol::SparseFile::from_raw(&data, 4096));
+            sparse.split(limit)?;
+        }
+        images.push(UpdateImage {
+            partition,
+            image_name,
+            wire_partition: partition.to_string(),
+            size,
+            prepared_data: if freeze_data { Some(data) } else { None },
+        });
+    }
+    let mut selected_slot = match slot {
+        fastboot_protocol::SlotSelection::Named(name) => Some(name.clone()),
+        fastboot_protocol::SlotSelection::Current => None,
+        _ => return Err("update --slot=all/other is not supported".into()),
+    };
+    for image in &mut images {
+        // AOSP do_for_partitions treats an unsupported has-slot variable
+        // (terminal FAIL or transport error) as "no" (fastboot.cpp:1371-1375),
+        // so a non-A/B bootloader still updates with unsuffixed names. A
+        // successful reply must be an unambiguous yes/no; anything else is a
+        // fail-closed ambiguity instead of a guess.
+        let has_slot = try_getvar_value(transport, &format!("has-slot:{}", image.partition))
+            .map(|value| value.trim().to_string())
+            .unwrap_or_else(|| "no".to_string());
+        match has_slot.as_str() {
+            "no" => {}
+            "yes" => {
+                if selected_slot.is_none() {
+                    let current = update_getvar(transport, "current-slot")?;
+                    // AOSP get_current_slot strips the leading '_' and
+                    // surrounding whitespace (fastboot.cpp:1286-1291); the
+                    // single-command path normalises the same way.
+                    let current = current.trim().trim_start_matches('_');
+                    match fastboot_protocol::SlotSelection::parse(Some(current))? {
+                        fastboot_protocol::SlotSelection::Named(name) => selected_slot = Some(name),
+                        _ => return Err("device returned no concrete current-slot".into()),
+                    }
+                }
+                image.wire_partition =
+                    format!("{}_{}", image.partition, selected_slot.as_ref().unwrap());
+            }
+            value => {
+                return Err(format!("invalid has-slot:{} value: {value}", image.partition).into())
+            }
+        }
+    }
+    Ok(images)
+}
+
+/// Execute the bounded legacy update image-list path (not AOSP's full task planner).
 fn do_update<T: FastbootTransport>(
     transport: &mut T,
     zip_path: &str,
     gopts: &GlobalOptions,
+    slot: &fastboot_protocol::SlotSelection,
 ) -> Result<(), Box<dyn std::error::Error>> {
     // --- Step 1: 打开 update.zip ---
     let zip_file = match File::open(zip_path) {
@@ -1418,13 +2006,7 @@ fn do_update<T: FastbootTransport>(
         }
     };
 
-    let mut archive = match ZipArchive::new(zip_file) {
-        Ok(a) => a,
-        Err(e) => {
-            eprintln!("[fastboot-rs] 错误: 无法解析 zip 文件 '{zip_path}': {e}");
-            std::process::exit(1);
-        }
-    };
+    let mut archive = open_update_zip(zip_file)?;
 
     println!("[fastboot-rs] 已打开 update.zip ({} 个条目)", archive.len());
 
@@ -1457,7 +2039,7 @@ fn do_update<T: FastbootTransport>(
     println!("[fastboot-rs] --------------------------------------------");
 
     // 检查兼容性
-    check_android_info(transport, &android_info)?;
+    let required = check_android_info(transport, &android_info)?;
     println!("[fastboot-rs] 设备兼容性检查通过");
 
     // 获取 max-download-size
@@ -1476,78 +2058,29 @@ fn do_update<T: FastbootTransport>(
         );
     }
 
-    // 获取当前 slot
-    let current_slot = match transport.send_cmd("getvar:current-slot") {
-        Ok(_) => match transport.recv_response() {
-            Ok(fastboot_protocol::FastbootResponse::Okay(val)) => {
-                let s = val.trim().to_string();
-                if !s.is_empty() { Some(s) } else { None }
-            }
-            _ => None,
-        },
-        _ => None,
-    };
-    if let Some(ref slot) = current_slot {
-        println!("[fastboot-rs] 当前 slot: {slot}");
-    }
-
-    // --- Step 3: 按 AOSP 顺序刷写分区镜像 ---
-    // 收集 zip 中存在的镜像文件名以便快速查找
-    let zip_names: std::collections::HashSet<String> = archive
-        .file_names()
-        .map(|n| n.to_string())
-        .collect();
-
+    let images = prepare_update_images(transport, &mut archive, &required, slot, max_download_size, gopts)?;
+    // Every selected image and partition/slot query passed before any download.
     println!("[fastboot-rs] 开始刷写分区镜像...\n");
-
-    for &(partition, img_name, optional) in AOSP_IMAGES {
-        // 检查 zip 中是否存在此镜像
-        if !zip_names.contains(img_name) {
-            if optional {
-                println!(
-                    "[fastboot-rs]   {img_name}: 未找到，跳过（可选）"
-                );
-            } else {
-                eprintln!(
-                    "[fastboot-rs] 错误: 必需的镜像 '{img_name}' 在 zip 中未找到"
-                );
-                std::process::exit(1);
-            }
-            continue;
-        }
-
+    for image in images {
+        let partition = image.partition;
+        let img_name = image.image_name;
+        let partition_with_slot = image.wire_partition;
         println!("[fastboot-rs] >>> 刷写 {img_name} -> 分区 {partition}");
 
-        // 从 zip 读取镜像数据
-        let image_data = match archive.by_name(img_name) {
-            Ok(mut entry) => {
-                let mut data = Vec::new();
-                entry.read_to_end(&mut data)?;
-                data
-            }
-            Err(e) => {
-                eprintln!(
-                    "[fastboot-rs] 错误: 无法从 zip 读取 '{img_name}': {e}"
-                );
-                std::process::exit(1);
-            }
-        };
-
-        // AOSP SetVbmetaFlags: patch disable-verity/verification bits
-        // before flashing vbmeta partitions.
-        let image_data = if is_vbmeta_partition(partition) {
-            match patch_vbmeta_flags(&image_data, gopts) {
-                Some(patched) => {
-                    vlog!(gopts, "[fastboot-rs] vbmeta flags patched for {img_name} ({} bytes)", patched.len());
-                    patched
-                }
-                None => image_data,
-            }
+        // Selected vbmeta transforms were executed and frozen during preflight.
+        let image_data = if let Some(data) = image.prepared_data {
+            data
         } else {
-            image_data
+            let mut entry = archive.by_name(img_name)?;
+            let mut data = Vec::new();
+            entry.read_to_end(&mut data)?;
+            data
         };
 
         let file_size = image_data.len();
+        if file_size as u64 != image.size {
+            return Err(format!("update image changed after preflight: {img_name}").into());
+        }
         if file_size == 0 {
             eprintln!("[fastboot-rs] 错误: 镜像 '{img_name}' 为空");
             std::process::exit(1);
@@ -1562,16 +2095,6 @@ fn do_update<T: FastbootTransport>(
         println!(
             "[fastboot-rs]   {img_name}: {file_size} 字节"
         );
-
-        let partition_with_slot = if let Some(ref slot) = current_slot {
-            if !partition.ends_with('_') {
-                format!("{partition}_{slot}")
-            } else {
-                partition.to_string()
-            }
-        } else {
-            partition.to_string()
-        };
 
         let need_split = match max_download_size {
             Some(limit) if limit > 0 && file_size > limit => true,
@@ -1661,42 +2184,21 @@ fn do_update<T: FastbootTransport>(
                 transport.flush()?;
 
                 let post_resp = transport.recv_response()?;
-                if let fastboot_protocol::FastbootResponse::Fail(reason) = post_resp {
-                    eprintln!(
-                        "[fastboot-rs] payload 发送失败 (chunk {}/{}): {reason}",
-                        idx + 1,
-                        splits.len()
-                    );
-                    std::process::exit(1);
-                }
+                require_terminal_okay(&post_resp)?;
 
                 // flash
                 let flash_cmd = fastboot_protocol::flash(&partition_with_slot);
                 transport.send_cmd(&flash_cmd)?;
                 let flash_resp = transport.recv_response()?;
-                match &flash_resp {
-                    fastboot_protocol::FastbootResponse::Okay(val) => {
-                        println!(
-                            "[fastboot-rs]   {img_name} chunk {}/{} OK: {val}",
-                            idx + 1,
-                            splits.len()
-                        );
-                    }
-                    fastboot_protocol::FastbootResponse::Fail(reason) => {
-                        eprintln!(
-                            "[fastboot-rs] 错误: 刷写 {img_name} chunk {}/{} 失败: {reason}",
-                            idx + 1,
-                            splits.len()
-                        );
-                        std::process::exit(1);
-                    }
-                    other => {
-                        println!(
-                            "[fastboot-rs]   {img_name} chunk {}/{} 响应: {other:?}",
-                            idx + 1,
-                            splits.len()
-                        );
-                    }
+                require_terminal_okay(&flash_resp)?;
+                // Only the success message remains: every non-OKAY terminal
+                // shape has already stopped the plan above.
+                if let fastboot_protocol::FastbootResponse::Okay(val) = &flash_resp {
+                    println!(
+                        "[fastboot-rs]   {img_name} chunk {}/{} OK: {val}",
+                        idx + 1,
+                        splits.len()
+                    );
                 }
             }
         } else {
@@ -1735,28 +2237,17 @@ fn do_update<T: FastbootTransport>(
             transport.flush()?;
 
             let post_resp = transport.recv_response()?;
-            if let fastboot_protocol::FastbootResponse::Fail(reason) = &post_resp {
-                eprintln!("[fastboot-rs] payload 发送失败 ({img_name}): {reason}");
-                std::process::exit(1);
-            }
+            require_terminal_okay(&post_resp)?;
 
             // 发送 flash 命令
             let flash_cmd = fastboot_protocol::flash(&partition_with_slot);
             transport.send_cmd(&flash_cmd)?;
             let flash_resp = transport.recv_response()?;
-            match &flash_resp {
-                fastboot_protocol::FastbootResponse::Okay(val) => {
-                    println!("[fastboot-rs]   {img_name} -> {partition_with_slot} OK: {val}");
-                }
-                fastboot_protocol::FastbootResponse::Fail(reason) => {
-                    eprintln!(
-                        "[fastboot-rs] 错误: 刷写 {img_name} -> {partition_with_slot} 失败: {reason}"
-                    );
-                    std::process::exit(1);
-                }
-                other => {
-                    println!("[fastboot-rs]   {img_name} -> {partition_with_slot} 响应: {other:?}");
-                }
+            require_terminal_okay(&flash_resp)?;
+            // Only the success message remains: every non-OKAY terminal shape
+            // has already stopped the plan above.
+            if let fastboot_protocol::FastbootResponse::Okay(val) = &flash_resp {
+                println!("[fastboot-rs]   {img_name} -> {partition_with_slot} OK: {val}");
             }
         }
     }
@@ -1764,8 +2255,6 @@ fn do_update<T: FastbootTransport>(
     println!("\n[fastboot-rs] 所有分区已刷写完成。");
     Ok(())
 }
-
-/// Helper to handle download and flashing of an image file to a specified partition over fastboot transport.
 
 /// AOSP `copy_avb_footer()` pre-flight.
 ///
@@ -1907,14 +2396,19 @@ fn flash_image_file<T: FastbootTransport>(
         };
 
         // AOSP SetVbmetaFlags: patch disable-verity/verification bits
-        // before flashing vbmeta partitions.
+        // before flashing vbmeta partitions. A recognized-but-corrupt AVB
+        // structure fails closed here, before any download bytes move.
         let image_data = if is_vbmeta_partition(partition_label) {
             match patch_vbmeta_flags(&image_data, gopts) {
-                Some(patched) => {
+                Ok(Some(patched)) => {
                     vlog!(gopts, "[fastboot-rs] vbmeta flags patched ({} bytes)", patched.len());
                     patched
                 }
-                None => image_data,
+                Ok(None) => image_data,
+                Err(error) => {
+                    eprintln!("Error: vbmeta '{}': {error}", image_path.display());
+                    std::process::exit(1);
+                }
             }
         } else {
             image_data
@@ -1973,15 +2467,10 @@ fn flash_image_file<T: FastbootTransport>(
                 Err(e) => status_epilog_failed(&format!("status read failed: {e}")),
             };
             match dl_resp {
-                fastboot_protocol::FastbootResponse::Data(expected_len) => {
-                    if expected_len != payload.len() as u32 {
-                        status_epilog_failed(&format!(
-                            "device requested {expected_len} bytes, but sparse chunk {} is {} bytes",
-                            idx + 1,
-                            payload.len()
-                        ));
-                    }
-                }
+                // AOSP `Download` sends the full buffer regardless of the
+                // size the DATA reply advertises; a short transfer is the
+                // device's decision to stop (fastboot_driver.cpp SendBuffer).
+                fastboot_protocol::FastbootResponse::Data(_) => {}
                 fastboot_protocol::FastbootResponse::Fail(reason) => {
                     status_epilog_failed(&remote_error(&reason))
                 }
@@ -2042,7 +2531,13 @@ fn flash_image_file<T: FastbootTransport>(
                     }
                 },
             };
-            memory_payload = patch_vbmeta_flags(&data, gopts);
+            memory_payload = match patch_vbmeta_flags(&data, gopts) {
+                Ok(patched) => patched,
+                Err(error) => {
+                    eprintln!("Error: vbmeta '{}': {error}", image_path.display());
+                    std::process::exit(1);
+                }
+            };
             if let Some(ref patched) = memory_payload {
                 vlog!(gopts, "[fastboot-rs] vbmeta flags patched ({} bytes)", patched.len());
             }
@@ -2063,13 +2558,10 @@ fn flash_image_file<T: FastbootTransport>(
             Err(e) => status_epilog_failed(&format!("status read failed: {e}")),
         };
         match dl_resp {
-            fastboot_protocol::FastbootResponse::Data(expected_len) => {
-                if expected_len != effective_size as u32 {
-                    status_epilog_failed(&format!(
-                        "device requested {expected_len} bytes, but the payload is {effective_size} bytes"
-                    ));
-                }
-            }
+            // AOSP `Download` sends the full buffer regardless of the size
+            // the DATA reply advertises; a short transfer is the device's
+            // decision to stop (fastboot_driver.cpp SendBuffer).
+            fastboot_protocol::FastbootResponse::Data(_) => {}
             fastboot_protocol::FastbootResponse::Fail(reason) => {
                 status_epilog_failed(&remote_error(&reason))
             }
@@ -2198,14 +2690,187 @@ fn stored_network_target() -> Option<String> {
     })
 }
 
+// Bound the in-memory fetch and repack on a mobile host. Oversized images
+// fail before any payload download; this is not a sparse flash route.
+const MAX_VENDOR_BOOT_REPACK_SIZE: u64 = 256 * 1024 * 1024;
+
+fn vendor_ramdisk_target(partition: &str) -> Option<(&str, &str)> {
+    let (base, name) = partition.split_once(':')?;
+    matches!(base, "vendor_boot" | "vendor_boot_a" | "vendor_boot_b").then_some((base, name))
+}
+
+fn validate_repack_slot(base: &str, slot: &fastboot_protocol::SlotSelection) -> Result<(), String> {
+    use fastboot_protocol::SlotSelection;
+    match slot {
+        SlotSelection::Current => Ok(()),
+        SlotSelection::Named(name) if name == "a" || name == "b" => {
+            if let Some(suffix) = base.strip_prefix("vendor_boot_") {
+                if suffix != name {
+                    return Err(format!("vendor_boot partition slot {suffix} conflicts with --slot={name}"));
+                }
+            }
+            Ok(())
+        }
+        _ => Err("vendor_boot repack supports only one slot (a or b)".into()),
+    }
+}
+
+fn resolve_repack_partition(
+    transport: &mut FastbootConnection,
+    base: &str,
+    slot: &fastboot_protocol::SlotSelection,
+) -> Result<String, Box<dyn std::error::Error>> {
+    if base != "vendor_boot" {
+        // A literal vendor_boot_a/b is already resolved; never re-suffix it.
+        return Ok(base.to_owned());
+    }
+    let has_slot = getvar_value(transport, "has-slot:vendor_boot")?;
+    match (has_slot.trim(), slot) {
+        ("no", fastboot_protocol::SlotSelection::Current) => Ok(base.to_owned()),
+        ("no", _) => Err("device reports vendor_boot has no slots; --slot cannot be honored".into()),
+        ("yes", _) => {
+            let selected = match slot {
+                fastboot_protocol::SlotSelection::Named(name) => name.to_owned(),
+                _ => getvar_value(transport, "current-slot")?,
+            };
+            let selected = selected.trim().strip_prefix('_').unwrap_or(selected.trim());
+            if !matches!(selected, "a" | "b") {
+                return Err(format!("unsupported vendor_boot slot {selected:?}").into());
+            }
+            Ok(format!("vendor_boot_{selected}"))
+        }
+        _ => Err("unexpected has-slot:vendor_boot reply".into()),
+    }
+}
+
+fn read_repack_input(path: &Path, label: &str) -> Result<Vec<u8>, Box<dyn std::error::Error>> {
+    if !fs::metadata(path)?.is_file() {
+        return Err(format!("replacement {label} must be a regular file").into());
+    }
+    let file = File::open(path)?;
+    let bytes = file.metadata()?.len();
+    if bytes == 0 || bytes > MAX_VENDOR_BOOT_REPACK_SIZE {
+        return Err(format!("invalid replacement {label} size: {bytes} bytes").into());
+    }
+    let mut input = Vec::new();
+    file.take(MAX_VENDOR_BOOT_REPACK_SIZE + 1).read_to_end(&mut input)?;
+    if input.len() as u64 != bytes {
+        return Err(format!("replacement {label} changed size while reading").into());
+    }
+    if input.starts_with(&fastboot_protocol::SPARSE_HEADER_MAGIC.to_le_bytes()) {
+        return Err(format!("sparse replacement {label} is not supported").into());
+    }
+    Ok(input)
+}
+
+fn flash_vendor_ramdisk(
+    transport: &mut FastbootConnection,
+    target: &str,
+    name: &str,
+    ramdisk: &[u8],
+    dtb: Option<&[u8]>,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let fetch_limit = max_fetch_size(transport)?;
+    let size = fetch_partition_size(transport, target)?;
+    if size == 0 || size > MAX_VENDOR_BOOT_REPACK_SIZE {
+        return Err(format!("invalid vendor_boot partition size for repack: {size} bytes").into());
+    }
+    let mut original = Vec::new();
+    original.try_reserve_exact(size as usize)?;
+    fetch_range(transport, target, &mut original, 0, size, fetch_limit)?;
+    let repacked = fastboot_protocol::vendor_boot::repack_vendor_ramdisk(&original, name, ramdisk, dtb)
+        .map_err(|error| format!("vendor_boot repack failed: {error}"))?;
+    drop(original);
+
+    let max_download = parse_max_download_size(&getvar_value(transport, "max-download-size")?)
+        .ok_or("device returned an invalid max-download-size")?;
+    if repacked.len() > max_download {
+        return Err(format!("repacked vendor_boot exceeds max-download-size {max_download}; sparse repack is not supported").into());
+    }
+
+    let sending = status_prolog(&format_sending_action(target, repacked.len()));
+    transport.send_cmd(&fastboot_protocol::download(repacked.len() as u32))?;
+    let accepted = recv_data_size(transport, "vendor_boot download")?;
+    if accepted != repacked.len() as u64 {
+        return Err(format!("vendor_boot download accepted {accepted} of {} bytes", repacked.len()).into());
+    }
+    for chunk in repacked.chunks(1024 * 1024) {
+        transport.write_all(chunk)?;
+    }
+    transport.flush()?;
+    recv_and_print_info(transport)?;
+    status_epilog_okay(sending);
+
+    let writing = status_prolog(&format_writing_action(target));
+    transport.send_cmd(&fastboot_protocol::flash(target))?;
+    recv_and_print_info(transport)?;
+    status_epilog_okay(writing);
+    Ok(())
+}
+
+/// Parsed compatibility flags must never silently promise missing orchestration.
+/// Keep this gate before target opening, local-file reads, and storage operations.
+fn validate_supported_options(cli: &Cli) -> Result<(), Box<dyn std::error::Error>> {
+    for (requested, option) in [
+        (cli.skip_secondary, "--skip-secondary"),
+        (cli.force, "--force"),
+        (cli.unbuffered, "--unbuffered"),
+    ] {
+        if requested {
+            return Err(format!("{option} is not supported; refusing before any I/O").into());
+        }
+    }
+    if cli.skip_reboot {
+        return Err("--skip-reboot is not supported; flash/update currently do not automatically reboot; refusing before any I/O".into());
+    }
+    if cli.set_active.is_some() && cli.command.is_some() {
+        return Err("--set-active is not supported with a subcommand; refusing before any I/O".into());
+    }
+    if matches!(cli.slot.as_deref(), Some("all" | "other")) {
+        return Err("--slot=all/other is not supported; refusing before any I/O".into());
+    }
+    if cli.slot.is_some()
+        && !matches!(
+            cli.command,
+            Some(Commands::Flash { .. })
+                | Some(Commands::WipeSuper { .. })
+                | Some(Commands::FlashRaw { .. })
+                | Some(Commands::Erase { .. })
+                | Some(Commands::Format { .. })
+                | Some(Commands::Fetch { .. })
+                | Some(Commands::Update { .. })
+        )
+    {
+        return Err("--slot is not supported for this command; refusing before any I/O".into());
+    }
+    if (cli.disable_verity || cli.disable_verification)
+        && !matches!(
+            cli.command,
+            Some(Commands::Flash { .. }) | Some(Commands::Update { .. })
+        )
+    {
+        return Err("--disable-verity/--disable-verification are not supported for this command; refusing before any I/O".into());
+    }
+    Ok(())
+}
+
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let cli = Cli::parse();
+    validate_supported_options(&cli)?;
+    if cli.dtb.is_some()
+        && !matches!(&cli.command, Some(Commands::Flash { partition, .. }) if vendor_ramdisk_target(partition).is_some())
+    {
+        return Err("--dtb requires flash vendor_boot:RAMDISK with a replacement file".into());
+    }
     let addr = if cli.serial.is_some() || cli.usb {
         resolve_target_addr(cli.serial.as_deref(), 5554)?
     } else {
         stored_network_target().unwrap_or(resolve_target_addr(None, 5554)?)
     };
     let use_usb = cli.usb;
+    // The raw `-s` value: USB selection needs it verbatim (a device serial),
+    // while network transports consume the resolved address instead.
+    let cli_serial = cli.serial.clone();
     let slot_selection = fastboot_protocol::SlotSelection::parse(cli.slot.as_deref())?;
 
     // AOSP-mirror global options, constructed once and threaded through.
@@ -2237,7 +2902,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let Some(command) = cli.command else {
         // AOSP accepts `fastboot --set-active=b` with no subcommand.
         if let Some(value) = cli.set_active.as_deref() {
-            let mut transport = open_transport(use_usb, &addr, Duration::from_secs(3))?;
+            let mut transport = open_transport(use_usb, cli_serial.as_deref(), &addr, Duration::from_secs(3))?;
             apply_set_active(&mut transport, value)?;
             return Ok(());
         }
@@ -2252,7 +2917,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             } else {
                 address
             };
-            open_transport(false, &transport_address, Duration::from_secs(3))?;
+            open_transport(false, None, &transport_address, Duration::from_secs(3))?;
             store_connected_device(&connected_devices_path()?, &target)?;
             println!("connected to {target}");
         }
@@ -2298,7 +2963,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     std::process::exit(1);
                 }
             } else {
-                match open_transport(false, &addr, Duration::from_secs(2)) {
+                match open_transport(false, None, &addr, Duration::from_secs(2)) {
                     Ok(mut transport) => {
                         let mut details = String::new();
                         if long {
@@ -2327,7 +2992,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
         Commands::Getvar { variable } => {
             let started = std::time::Instant::now();
-            let mut transport = match open_transport(use_usb, &addr, Duration::from_secs(3)) {
+            let mut transport = match open_transport(use_usb, cli_serial.as_deref(), &addr, Duration::from_secs(3)) {
                 Ok(t) => t,
                 Err(e) => {
                     eprintln!("Error: {}", e);
@@ -2364,7 +3029,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             if slot.is_empty() {
                 return Err("set_active requires a non-empty SLOT".into());
             }
-            let mut transport = match open_transport(use_usb, &addr, Duration::from_secs(3)) {
+            let mut transport = match open_transport(use_usb, cli_serial.as_deref(), &addr, Duration::from_secs(3)) {
                 Ok(t) => t,
                 Err(e) => {
                     eprintln!("Error: {}", e);
@@ -2378,6 +3043,22 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
         Commands::Flash { partition, file } => {
             let started = std::time::Instant::now();
+            let repack = vendor_ramdisk_target(&partition);
+            if repack.is_none() && partition.starts_with("vendor_boot_") && partition.contains(':') {
+                return Err("vendor_boot repack requires an unslotted target or slot a/b".into());
+            }
+            let replacement = if let Some((base, name)) = repack {
+                validate_repack_slot(base, &slot_selection)?;
+                if name.is_empty() || name.len() > 32 || name.contains(':') {
+                    return Err("invalid vendor_boot ramdisk selector".into());
+                }
+                let path = file.as_deref().ok_or("vendor_boot ramdisk replacement requires a file")?;
+                let ramdisk = read_repack_input(Path::new(path), "ramdisk")?;
+                let dtb = cli.dtb.as_deref().map(|path| read_repack_input(path, "DTB")).transpose()?;
+                Some((base, name, ramdisk, dtb))
+            } else {
+                None
+            };
             let image_path = match fastboot_protocol::resolve_image_path(
                 &partition,
                 file.as_deref(),
@@ -2390,7 +3071,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 }
             };
 
-            let mut transport = match open_transport(use_usb, &addr, Duration::from_secs(3)) {
+            let mut transport = match open_transport(use_usb, cli_serial.as_deref(), &addr, Duration::from_secs(3)) {
                 Ok(t) => t,
                 Err(e) => {
                     eprintln!("Error: {}", e);
@@ -2399,8 +3080,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             };
             println!("[fastboot-rs] Connected to fastboot target {}", addr);
 
-            let wire_partition = resolve_wire_partition(&mut transport, &partition, &slot_selection)?;
-            flash_image_file(&mut transport, &partition, &wire_partition, &image_path, &gopts)?;
+            if let Some((base, name, ramdisk, dtb)) = replacement {
+                let target = resolve_repack_partition(&mut transport, base, &slot_selection)?;
+                flash_vendor_ramdisk(&mut transport, &target, name, &ramdisk, dtb.as_deref())?;
+            } else {
+                let wire_partition = resolve_wire_partition(&mut transport, &partition, &slot_selection)?;
+                flash_image_file(&mut transport, &partition, &wire_partition, &image_path, &gopts)?;
+            }
             // AOSP Epilog(): every successful command ends with the total time.
             print_finished(started);
         }
@@ -2418,7 +3104,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 }
             };
 
-            let mut transport = match open_transport(use_usb, &addr, Duration::from_secs(3)) {
+            let mut transport = match open_transport(use_usb, cli_serial.as_deref(), &addr, Duration::from_secs(3)) {
                 Ok(t) => t,
                 Err(e) => {
                     eprintln!("Error: {}", e);
@@ -2433,7 +3119,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
         Commands::Erase { partition } => {
             let started = std::time::Instant::now();
-            let mut transport = match open_transport(use_usb, &addr, Duration::from_secs(3)) {
+            let mut transport = match open_transport(use_usb, cli_serial.as_deref(), &addr, Duration::from_secs(3)) {
                 Ok(t) => t,
                 Err(e) => {
                     eprintln!("Error: {}", e);
@@ -2441,6 +3127,20 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 }
             };
             let wire_partition = resolve_wire_partition(&mut transport, &partition, &slot_selection)?;
+            // AOSP `erase` asks `partition-type:<resolved>` first and warns
+            // when the partition holds a formattable filesystem
+            // (fastboot.cpp: "Did you mean to fastboot format this %s
+            // partition?"; the generator table in fs.cpp is ext4 + f2fs).
+            if let Some(partition_type) =
+                try_getvar_value(&mut transport, &format!("partition-type:{wire_partition}"))
+            {
+                if matches!(partition_type.trim(), "ext4" | "f2fs") {
+                    eprintln!(
+                        "******** Did you mean to fastboot format this {} partition?",
+                        partition_type.trim()
+                    );
+                }
+            }
             let cmd = format!("erase:{}", wire_partition);
             // AOSP `Erase()`: `Erasing '<partition>'` around `erase:<partition>`.
             let erasing = status_prolog(&format_erasing_action(&wire_partition));
@@ -2460,12 +3160,18 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             }
             print_finished(started);
         }
-        Commands::Reboot { target } => run_reboot(use_usb, &addr, target.as_deref())?,
-        Commands::RebootBootloader => run_reboot(use_usb, &addr, Some("bootloader"))?,
-        Commands::RebootRecovery => run_reboot(use_usb, &addr, Some("recovery"))?,
-        Commands::RebootFastboot => run_reboot(use_usb, &addr, Some("fastboot"))?,
+        Commands::Reboot { target } => run_reboot(use_usb, cli_serial.as_deref(), &addr, target.as_deref())?,
+        Commands::RebootBootloader => {
+            run_reboot(use_usb, cli_serial.as_deref(), &addr, Some("bootloader"))?
+        }
+        Commands::RebootRecovery => {
+            run_reboot(use_usb, cli_serial.as_deref(), &addr, Some("recovery"))?
+        }
+        Commands::RebootFastboot => {
+            run_reboot(use_usb, cli_serial.as_deref(), &addr, Some("fastboot"))?
+        }
         Commands::Oem { command } => {
-            let mut transport = match open_transport(use_usb, &addr, Duration::from_secs(3)) {
+            let mut transport = match open_transport(use_usb, cli_serial.as_deref(), &addr, Duration::from_secs(3)) {
                 Ok(t) => t,
                 Err(e) => {
                     eprintln!("Error: {}", e);
@@ -2478,7 +3184,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             println!("[fastboot-rs] OEM response: {:?}", resp);
         }
         Commands::CreateLogicalPartition { partition, size } => {
-            let mut transport = match open_transport(use_usb, &addr, Duration::from_secs(3)) {
+            let mut transport = match open_transport(use_usb, cli_serial.as_deref(), &addr, Duration::from_secs(3)) {
                 Ok(t) => t,
                 Err(e) => {
                     eprintln!("Error: {}", e);
@@ -2492,7 +3198,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             println!("[fastboot-rs] Create logical partition response: {:?}", resp);
         }
         Commands::DeleteLogicalPartition { partition } => {
-            let mut transport = match open_transport(use_usb, &addr, Duration::from_secs(3)) {
+            let mut transport = match open_transport(use_usb, cli_serial.as_deref(), &addr, Duration::from_secs(3)) {
                 Ok(t) => t,
                 Err(e) => {
                     eprintln!("Error: {}", e);
@@ -2506,7 +3212,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             println!("[fastboot-rs] Delete logical partition response: {:?}", resp);
         }
         Commands::ResizeLogicalPartition { partition, size } => {
-            let mut transport = match open_transport(use_usb, &addr, Duration::from_secs(3)) {
+            let mut transport = match open_transport(use_usb, cli_serial.as_deref(), &addr, Duration::from_secs(3)) {
                 Ok(t) => t,
                 Err(e) => {
                     eprintln!("Error: {}", e);
@@ -2520,7 +3226,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             println!("[fastboot-rs] Resize logical partition response: {:?}", resp);
         }
         Commands::Boot { kernel, ramdisk, second } => {
-            let mut transport = match open_transport(use_usb, &addr, Duration::from_secs(3)) {
+            let mut transport = match open_transport(use_usb, cli_serial.as_deref(), &addr, Duration::from_secs(3)) {
                 Ok(t) => t,
                 Err(e) => {
                     eprintln!("[fastboot-rs] 错误: {}", e);
@@ -2658,7 +3364,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             };
 
 
-            let mut transport = match open_transport(use_usb, &addr, Duration::from_secs(3)) {
+            let mut transport = match open_transport(use_usb, cli_serial.as_deref(), &addr, Duration::from_secs(3)) {
                 Ok(t) => t,
                 Err(e) => {
                     eprintln!("[fastboot-rs] 错误: {}", e);
@@ -2691,15 +3397,16 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     std::process::exit(1);
                 }
                 other => {
-                    println!(
-                        "[fastboot-rs] 刷写分区 '{}' 响应: {:?}",
+                    eprintln!(
+                        "[fastboot-rs] 错误: 意外的 flash 终态 '{}': {:?}",
                         partition, other
                     );
+                    std::process::exit(1);
                 }
             }
         }
         Commands::Fetch { partition, out_file, offset, size } => {
-            let mut transport = match open_transport(use_usb, &addr, Duration::from_secs(3)) {
+            let mut transport = match open_transport(use_usb, cli_serial.as_deref(), &addr, Duration::from_secs(3)) {
                 Ok(t) => t,
                 Err(e) => {
                     eprintln!("Error: {}", e);
@@ -2720,7 +3427,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             );
         }
         Commands::Continue => {
-            let mut transport = match open_transport(use_usb, &addr, Duration::from_secs(3)) {
+            let mut transport = match open_transport(use_usb, cli_serial.as_deref(), &addr, Duration::from_secs(3)) {
                 Ok(t) => t,
                 Err(e) => {
                     eprintln!("Error: {}", e);
@@ -2751,7 +3458,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 )
                 .into());
             }
-            let mut transport = open_transport(use_usb, &addr, Duration::from_secs(3))?;
+            let mut transport = open_transport(use_usb, cli_serial.as_deref(), &addr, Duration::from_secs(3))?;
             transport.send_cmd(&fastboot_protocol::download(256))?;
             match transport.recv_response()? {
                 fastboot_protocol::FastbootResponse::Data(size) if size == 256 => {}
@@ -2775,7 +3482,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             }
         }
         Commands::SnapshotUpdate { action } => {
-            let mut transport = match open_transport(use_usb, &addr, Duration::from_secs(3)) {
+            let mut transport = match open_transport(use_usb, cli_serial.as_deref(), &addr, Duration::from_secs(3)) {
                 Ok(t) => t,
                 Err(e) => {
                     eprintln!("Error: {}", e);
@@ -2794,7 +3501,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
         Commands::Format { partition, partition_type } => {
             let wire_partition = slot_selection.partition_name(&partition)?;
-            let mut transport = match open_transport(use_usb, &addr, Duration::from_secs(3)) {
+            let mut transport = match open_transport(use_usb, cli_serial.as_deref(), &addr, Duration::from_secs(3)) {
                 Ok(t) => t,
                 Err(e) => {
                     eprintln!("Error: {}", e);
@@ -2821,40 +3528,21 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             }
         }
         Commands::GetStaged { out_file } => {
-            let mut transport = match open_transport(use_usb, &addr, Duration::from_secs(3)) {
+            let mut transport = match open_transport(use_usb, cli_serial.as_deref(), &addr, Duration::from_secs(3)) {
                 Ok(t) => t,
                 Err(e) => {
                     eprintln!("Error: {}", e);
                     std::process::exit(1);
                 }
             };
-            transport.send_cmd("get_staged")?;
-            let data_size = match recv_data_response(&mut transport, "get_staged")? {
-                fastboot_protocol::FastbootResponse::Data(size) if size > 0 => size as usize,
-                fastboot_protocol::FastbootResponse::Data(_) => {
-                    return Err("get_staged failed: device returned zero bytes".into());
-                }
-                _ => unreachable!("recv_data_response only returns DATA"),
-            };
-            let mut output = File::create(&out_file)?;
-            let mut remaining = data_size;
-            let mut buffer = [0u8; 1024 * 1024];
-            while remaining > 0 {
-                let chunk_size = remaining.min(buffer.len());
-                transport.read_exact(&mut buffer[..chunk_size])?;
-                output.write_all(&buffer[..chunk_size])?;
-                remaining -= chunk_size;
-            }
-            output.sync_all()?;
-            let final_resp = transport.recv_response()?;
-            match final_resp {
-                fastboot_protocol::FastbootResponse::Okay(msg) => {
-                    println!("[fastboot-rs] GetStaged wrote {} bytes to '{}': {}", data_size, out_file, msg);
-                }
-                fastboot_protocol::FastbootResponse::Fail(reason) => {
-                    return Err(format!("get_staged failed after receiving data: {reason}").into());
-                }
-                other => return Err(format!("unexpected get_staged final response: {other:?}").into()),
+            let mut output = PendingOutput::new(Path::new(&out_file))?;
+            // AOSP CLI's `get_staged` calls FastBootDriver::Upload/FB_CMD_UPLOAD.
+            transport.send_cmd("upload")?;
+            let size = recv_data_size(&mut transport, "get_staged")?;
+            let response = receive_payload(&mut transport, &mut output.file, size)?;
+            output.publish()?;
+            if let fastboot_protocol::FastbootResponse::Okay(msg) = response {
+                println!("[fastboot-rs] GetStaged wrote {size} bytes to '{out_file}': {msg}");
             }
         }
         Commands::Stage { file } => {
@@ -2914,7 +3602,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 }
             };
 
-            let mut transport = match open_transport(use_usb, &addr, Duration::from_secs(3)) {
+            let mut transport = match open_transport(use_usb, cli_serial.as_deref(), &addr, Duration::from_secs(3)) {
                 Ok(t) => t,
                 Err(e) => {
                     eprintln!("[fastboot-rs] 错误: {}", e);
@@ -2954,15 +3642,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             transport.send_cmd(&download_cmd)?;
             let dl_resp = transport.recv_response()?;
             match dl_resp {
-                fastboot_protocol::FastbootResponse::Data(expected_len) => {
-                    if expected_len != file_size as u32 {
-                        eprintln!(
-                            "[fastboot-rs] 错误: 设备请求 {} 字节，但本地数据为 {} 字节",
-                            expected_len, file_size
-                        );
-                        std::process::exit(1);
-                    }
-                }
+                // AOSP `Download` sends the full buffer regardless of the
+                // size the DATA reply advertises; a short transfer is the
+                // device's decision to stop (fastboot_driver.cpp SendBuffer).
+                fastboot_protocol::FastbootResponse::Data(_) => {}
                 fastboot_protocol::FastbootResponse::Fail(reason) => {
                     eprintln!("[fastboot-rs] download 失败: {}", reason);
                     std::process::exit(1);
@@ -3014,12 +3697,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     std::process::exit(1);
                 }
                 other => {
-                    println!("[fastboot-rs] Stage 响应: {:?}", other);
+                    eprintln!("[fastboot-rs] 错误: 意外的 Stage 终态: {:?}", other);
+                    std::process::exit(1);
                 }
             }
         }
         Commands::Shutdown => {
-            let mut transport = match open_transport(use_usb, &addr, Duration::from_secs(3)) {
+            let mut transport = match open_transport(use_usb, cli_serial.as_deref(), &addr, Duration::from_secs(3)) {
                 Ok(t) => t,
                 Err(e) => {
                     eprintln!("Error: {}", e);
@@ -3059,7 +3743,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             }
         }
         Commands::Flashing { action } => {
-            let mut transport = match open_transport(use_usb, &addr, Duration::from_secs(3)) {
+            let mut transport = match open_transport(use_usb, cli_serial.as_deref(), &addr, Duration::from_secs(3)) {
                 Ok(t) => t,
                 Err(e) => {
                     eprintln!("Error: {}", e);
@@ -3083,7 +3767,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             }
         }
         Commands::Update { zip_file } => {
-            let mut transport = match open_transport(use_usb, &addr, Duration::from_secs(3)) {
+            let mut transport = match open_transport(use_usb, cli_serial.as_deref(), &addr, Duration::from_secs(3)) {
                 Ok(t) => t,
                 Err(e) => {
                     eprintln!("[fastboot-rs] 错误: {e}");
@@ -3091,10 +3775,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 }
             };
             println!("[fastboot-rs] 已连接至 fastboot 目标 {addr}");
-            do_update(&mut transport, &zip_file, &gopts)?;
+            do_update(&mut transport, &zip_file, &gopts, &slot_selection)?;
         }
         Commands::Gsi { action } => {
-            let mut transport = match open_transport(use_usb, &addr, Duration::from_secs(3)) {
+            let mut transport = match open_transport(use_usb, cli_serial.as_deref(), &addr, Duration::from_secs(3)) {
                 Ok(t) => t,
                 Err(e) => {
                     eprintln!("Error: {e}");
@@ -3217,7 +3901,7 @@ mod tests {
     #[test]
     #[cfg(not(feature = "usb"))]
     fn usb_mode_reports_feature_requirement_without_touching_tcp() {
-        let error = match open_transport(true, "127.0.0.1:5554", Duration::from_secs(1)) {
+        let error = match open_transport(true, None, "127.0.0.1:5554", Duration::from_secs(1)) {
             Ok(_) => panic!("USB mode must fail clearly when the optional feature is disabled"),
             Err(error) => error.to_string(),
         };
@@ -3499,7 +4183,7 @@ mod tests {
     fn patch_vbmeta_sets_verity_bit() {
         let data = fake_vbmeta();
         let opts = GlobalOptions { disable_verity: true, ..Default::default() };
-        let patched = patch_vbmeta_flags(&data, &opts).expect("should patch");
+        let patched = patch_vbmeta_flags(&data, &opts).expect("valid structure").expect("should patch");
         assert_eq!(patched[123] & 0x01, 0x01, "bit 0 = disable-verity");
         assert_eq!(patched[123] & 0x02, 0x00, "bit 1 unchanged");
     }
@@ -3508,7 +4192,7 @@ mod tests {
     fn patch_vbmeta_sets_verification_bit() {
         let data = fake_vbmeta();
         let opts = GlobalOptions { disable_verification: true, ..Default::default() };
-        let patched = patch_vbmeta_flags(&data, &opts).expect("should patch");
+        let patched = patch_vbmeta_flags(&data, &opts).expect("valid structure").expect("should patch");
         assert_eq!(patched[123] & 0x02, 0x02, "bit 1 = disable-verification");
         assert_eq!(patched[123] & 0x01, 0x00, "bit 0 unchanged");
     }
@@ -3517,7 +4201,7 @@ mod tests {
     fn patch_vbmeta_sets_both_bits() {
         let data = fake_vbmeta();
         let opts = GlobalOptions { disable_verity: true, disable_verification: true, ..Default::default() };
-        let patched = patch_vbmeta_flags(&data, &opts).expect("should patch");
+        let patched = patch_vbmeta_flags(&data, &opts).expect("valid structure").expect("should patch");
         assert_eq!(patched[123] & 0x03, 0x03, "both bits set");
     }
 
@@ -3525,14 +4209,14 @@ mod tests {
     fn patch_vbmeta_noop_without_flags() {
         let data = fake_vbmeta();
         let opts = GlobalOptions::default();
-        assert!(patch_vbmeta_flags(&data, &opts).is_none(), "no flags → None");
+        assert!(patch_vbmeta_flags(&data, &opts).expect("unrecognized or unchanged").is_none(), "no flags → None");
     }
 
     #[test]
     fn patch_vbmeta_rejects_short_buffer() {
         let data = vec![0u8; 100];
         let opts = GlobalOptions { disable_verity: true, ..Default::default() };
-        assert!(patch_vbmeta_flags(&data, &opts).is_none(), "too short → None");
+        assert!(patch_vbmeta_flags(&data, &opts).expect("unrecognized or unchanged").is_none(), "too short → None");
     }
 
     #[test]
@@ -3540,24 +4224,25 @@ mod tests {
         let mut data = vec![0u8; 256];
         data[0..4].copy_from_slice(b"XXXX"); // wrong magic
         let opts = GlobalOptions { disable_verity: true, ..Default::default() };
-        assert!(patch_vbmeta_flags(&data, &opts).is_none(), "no AVB0 → None");
+        assert!(patch_vbmeta_flags(&data, &opts).expect("unrecognized or unchanged").is_none(), "no AVB0 → None");
     }
 
     #[test]
     fn patch_vbmeta_via_avb_footer() {
-        // Simulate a boot image: 512 bytes of payload + AVB footer at end.
-        // vbmeta lives at offset 256 inside the image.
-        let mut data = vec![0u8; 512 + AVB_FOOTER_SIZE];
-        // Place AVB0 magic at offset 256
+        // Simulate a boot image with a packed AVB footer (avb_footer.h:
+        // original_image_size=12, vbmeta_offset=20, vbmeta_size=28).
+        // A 256-byte vbmeta header lives at offset 256; the footer is last.
+        let mut data = vec![0u8; 256 + VBMETA_HEADER_SIZE + AVB_FOOTER_SIZE];
         data[256..260].copy_from_slice(b"AVB0");
-        // Build footer at the end
         let footer_start = data.len() - AVB_FOOTER_SIZE;
         data[footer_start..footer_start + 4].copy_from_slice(b"AVBf");
-        // vbmeta_offset as BE u64 at footer+8
-        data[footer_start + 8..footer_start + 16].copy_from_slice(&256u64.to_be_bytes());
+        data[footer_start + 4..footer_start + 8].copy_from_slice(&1u32.to_be_bytes()); // major
+        data[footer_start + 12..footer_start + 20].copy_from_slice(&256u64.to_be_bytes()); // original size
+        data[footer_start + 20..footer_start + 28].copy_from_slice(&256u64.to_be_bytes()); // vbmeta offset
+        data[footer_start + 28..footer_start + 36].copy_from_slice(&(VBMETA_HEADER_SIZE as u64).to_be_bytes()); // vbmeta size
 
         let opts = GlobalOptions { disable_verity: true, disable_verification: true, ..Default::default() };
-        let patched = patch_vbmeta_flags(&data, &opts).expect("should patch via footer");
+        let patched = patch_vbmeta_flags(&data, &opts).expect("valid structure").expect("should patch via footer");
         // flags LSB at 256 + 123 = 379
         assert_eq!(patched[379] & 0x03, 0x03, "both bits set via footer path");
     }

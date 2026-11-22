@@ -32,14 +32,18 @@ impl Peer {
         Self(stream)
     }
 
-    fn expect(&mut self, expected: &[u8]) {
+    fn read_frame(&mut self, limit: usize) -> Vec<u8> {
         let mut header = [0; 8];
         self.0.read_exact(&mut header).unwrap();
         let length = u64::from_be_bytes(header);
-        assert_eq!(length, expected.len() as u64, "wrong command/payload frame length");
+        assert!(length <= limit as u64, "unexpected frame length {length}, limit {limit}");
         let mut payload = vec![0; length as usize];
         self.0.read_exact(&mut payload).unwrap();
-        assert_eq!(payload, expected, "wrong command order or bytes");
+        payload
+    }
+
+    fn expect(&mut self, expected: &[u8]) {
+        assert_eq!(self.read_frame(expected.len()), expected, "wrong command order or bytes");
     }
 
     fn send_fragmented(&mut self, messages: &[&[u8]]) {
@@ -55,7 +59,11 @@ impl Peer {
     }
 
     fn expect_closed(&mut self) {
-        assert_eq!(self.0.read(&mut [0; 1]).unwrap(), 0, "unexpected command after FAIL");
+        match self.0.read(&mut [0; 1]) {
+            Ok(0) => {}
+            Err(e) if matches!(e.kind(), std::io::ErrorKind::ConnectionReset | std::io::ErrorKind::ConnectionAborted) => {}
+            result => panic!("expected the CLI to close without another command: {result:?}"),
+        }
     }
 
     fn send(&mut self, messages: &[&[u8]]) {
@@ -121,6 +129,161 @@ fn run_cli_with(
     let output = child.wait_with_output().unwrap();
     peer.join().unwrap();
     output
+}
+
+/// `run_cli` variant where the peer script owns the whole exchange from the
+/// accepted `TcpStream`, including the FB01 handshake behavior.
+fn run_cli_stream(args: &[&str], script: impl FnOnce(TcpStream) + Send + 'static) -> Output {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = listener.local_addr().unwrap().to_string();
+    let peer = thread::spawn(move || {
+        let (stream, _) = listener.accept().unwrap();
+        script(stream)
+    });
+    let home = std::env::temp_dir().join(format!("fb-hs-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&home);
+    std::fs::create_dir_all(&home).unwrap();
+    let mut child = Command::new(env!("CARGO_BIN_EXE_fastboot-rs"))
+        .args(["-s", &format!("tcp:{address}")])
+        .args(args)
+        .env("HOME", &home)
+        .env_remove("ANDROID_SERIAL")
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        if child.try_wait().unwrap().is_some() {
+            break;
+        }
+        if Instant::now() >= deadline {
+            child.kill().unwrap();
+            let output = child.wait_with_output().unwrap();
+            let _ = peer.join();
+            panic!("CLI timed out: {output:?}");
+        }
+        thread::sleep(Duration::from_millis(5));
+    }
+    let output = child.wait_with_output().unwrap();
+    peer.join().unwrap();
+    output
+}
+
+fn expect_handshake(stream: &mut TcpStream) {
+    let mut handshake = [0u8; 4];
+    stream.read_exact(&mut handshake).unwrap();
+    assert_eq!(&handshake, b"FB01");
+}
+
+/// A strict client must fail the handshake WITHOUT sending any command bytes.
+/// A reset/abort also counts as "gave up": the client closed while the peer
+/// still had unread preamble bytes queued (the strict client never consumes
+/// a rejected raw preamble), which surfaces as ECONNRESET, not EOF.
+fn expect_no_more_bytes(stream: &mut TcpStream) {
+    stream.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+    let mut byte = [0u8; 1];
+    match stream.read(&mut byte) {
+        Ok(0) => {} // clean EOF after the client gave up
+        Ok(_) => panic!("client sent command bytes despite handshake failure"),
+        Err(e) if e.kind() == std::io::ErrorKind::WouldBlock
+            || e.kind() == std::io::ErrorKind::TimedOut
+            || e.kind() == std::io::ErrorKind::ConnectionReset
+            || e.kind() == std::io::ErrorKind::ConnectionAborted => {}
+        Err(e) => panic!("unexpected read error: {e}"),
+    }
+}
+
+#[test]
+fn tcp_handshake_accepts_a_slow_fb01_ack() {
+    // 1000ms is slower than the old 500ms budget and well inside AOSP's
+    // kHandshakeTimeoutMs (2000ms); the exchange must stay framed.
+    let output = run_cli_stream(&["getvar", "version"], |mut stream| {
+        expect_handshake(&mut stream);
+        thread::sleep(Duration::from_millis(1000));
+        stream.write_all(b"FB01").unwrap();
+        let command = b"getvar:version";
+        let mut len_buf = [0u8; 8];
+        stream.read_exact(&mut len_buf).unwrap();
+        assert_eq!(
+            u64::from_be_bytes(len_buf),
+            command.len() as u64,
+            "command must stay framed"
+        );
+        let mut received = vec![0u8; command.len()];
+        stream.read_exact(&mut received).unwrap();
+        assert_eq!(received, command);
+        let response = b"OKAY0.4";
+        stream.write_all(&(response.len() as u64).to_be_bytes()).unwrap();
+        stream.write_all(response).unwrap();
+    });
+    assert_eq!(output.status.code(), Some(0), "{output:?}");
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.contains("version: 0.4"), "{output:?}");
+}
+
+#[test]
+fn silent_target_is_a_handshake_error() {
+    let output = run_cli_stream(&["getvar", "version"], |mut stream| {
+        expect_handshake(&mut stream);
+        // No initialization message, ever.
+        expect_no_more_bytes(&mut stream);
+    });
+    assert_ne!(output.status.code(), Some(0), "{output:?}");
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains("Target may not support TCP fastboot"),
+        "stderr must carry the AOSP handshake diagnostic: {output:?}"
+    );
+}
+
+#[test]
+fn raw_fastboot_preamble_is_rejected_at_handshake() {
+    let output = run_cli_stream(&["getvar", "version"], |mut stream| {
+        expect_handshake(&mut stream);
+        // A raw-only device answers the handshake with a bare fastboot
+        // status; the strict client must not downgrade and send a command.
+        stream.write_all(b"FAILunknown command").unwrap();
+        expect_no_more_bytes(&mut stream);
+    });
+    assert_ne!(output.status.code(), Some(0), "{output:?}");
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains("Unrecognized initialization message"),
+        "stderr: {output:?}"
+    );
+}
+
+#[test]
+fn old_protocol_version_is_rejected_at_handshake() {
+    let output = run_cli_stream(&["getvar", "version"], |mut stream| {
+        expect_handshake(&mut stream);
+        stream.write_all(b"FB00").unwrap();
+        expect_no_more_bytes(&mut stream);
+    });
+    assert_ne!(output.status.code(), Some(0), "{output:?}");
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains("Unknown TCP protocol version"),
+        "stderr: {output:?}"
+    );
+}
+
+#[test]
+fn partial_handshake_preamble_is_rejected() {
+    let output = run_cli_stream(&["getvar", "version"], |mut stream| {
+        expect_handshake(&mut stream);
+        // Two bytes of "FB" and then silence: not an initialization message.
+        stream.write_all(b"FB").unwrap();
+        expect_no_more_bytes(&mut stream);
+    });
+    assert_ne!(output.status.code(), Some(0), "{output:?}");
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains("Target may not support TCP fastboot"),
+        "stderr: {output:?}"
+    );
 }
 
 #[test]
@@ -324,20 +487,56 @@ fn generic_download_failure_stops_before_payload_or_flash() {
 }
 
 #[test]
-fn get_staged_preserves_fragmented_payload_and_post_data_fail() {
-    let files = Files::new("staged");
+fn get_staged_uses_aosp_upload_and_preserves_fragmented_payload() {
+    let files = Files::new("staged-okay");
     let destination = files.path("staged.bin");
+    std::fs::write(&destination, b"previous output longer than payload").unwrap();
     let output = run_cli(&["get-staged", &destination], |mut peer| {
-        peer.expect(b"get_staged");
+        peer.expect(b"upload");
         peer.send(&[b"INFOOKAY FAIL DATA before payload", b"DATA0000000c"]);
         // DATA is opaque, including status-looking bytes, and may span TCP frames.
         peer.send_fragmented(&[b"OKAYF", b"AILDATA"]);
-        peer.send(&[b"TEXTOKAY FAIL DATA after payload", b"FAILupload rejected"]);
+        peer.send(&[b"TEXTOKAY FAIL DATA after payload", b"OKAYreceived"]);
+        peer.expect_closed();
+    });
+    assert!(output.status.success(), "{output:?}");
+    assert_eq!(std::fs::read(&destination).unwrap(), b"OKAYFAILDATA");
+    assert_eq!(std::fs::read_dir(&files.0).unwrap().count(), 1);
+}
+
+#[test]
+fn get_staged_keeps_old_file_until_terminal_okay() {
+    let files = Files::new("staged-fail");
+    let destination = files.path("staged.bin");
+    std::fs::write(&destination, b"original staged file").unwrap();
+    let output = run_cli(&["get-staged", &destination], |mut peer| {
+        // Keep output preservation independent of the wire assertion above:
+        // also allow the old CLI to reach the terminal failure in this test.
+        let command = peer.read_frame(10);
+        assert!(matches!(command.as_slice(), b"upload" | b"get_staged"));
+        peer.send(&[b"DATA0000000c", b"OKAYFAILDATA", b"FAILupload rejected"]);
         peer.expect_closed();
     });
     assert_eq!(output.status.code(), Some(1), "{output:?}");
-    assert_eq!(std::fs::read(&destination).unwrap(), b"OKAYFAILDATA");
+    assert_eq!(std::fs::read(&destination).unwrap(), b"original staged file");
     assert!(String::from_utf8_lossy(&output.stderr).contains("upload rejected"), "{output:?}");
+    assert_eq!(std::fs::read_dir(&files.0).unwrap().count(), 1);
+}
+
+#[cfg(unix)]
+#[test]
+fn get_staged_refuses_symlink_destination_before_request() {
+    let files = Files::new("staged-symlink");
+    let destination = files.path("staged.bin");
+    let referent = files.path("keep.bin");
+    std::fs::write(&referent, b"original file").unwrap();
+    std::os::unix::fs::symlink(&referent, &destination).unwrap();
+    let output = run_cli(&["get-staged", &destination], |mut peer| peer.expect_closed());
+    assert_eq!(output.status.code(), Some(1), "{output:?}");
+    assert!(String::from_utf8_lossy(&output.stderr).contains("must be a regular file"), "{output:?}");
+    assert_eq!(std::fs::read(&referent).unwrap(), b"original file");
+    assert_eq!(std::fs::read_link(&destination).unwrap(), std::path::PathBuf::from(&referent));
+    assert_eq!(std::fs::read_dir(&files.0).unwrap().count(), 2);
 }
 
 #[test]
@@ -376,8 +575,118 @@ fn offset_only_fetch_propagates_post_data_fail() {
         peer.expect_closed();
     });
     assert_eq!(output.status.code(), Some(1), "{output:?}");
-    assert_eq!(std::fs::read(&destination).unwrap(), b"abc");
     assert!(String::from_utf8_lossy(&output.stderr).contains("fetch rejected"), "{output:?}");
+    assert!(std::fs::read_dir(&files.0).unwrap().next().is_none(), "failed fetch left output or staging file");
+}
+
+#[test]
+fn fetch_does_not_replace_existing_file_after_later_chunk_fails() {
+    let files = Files::new("fetch-later-fail");
+    let destination = files.path("fetch.bin");
+    std::fs::write(&destination, b"original image").unwrap();
+    let output = run_cli(&["fetch", "boot", &destination], |mut peer| {
+        peer.expect(b"getvar:has-slot:boot");
+        peer.send(&[b"OKAYno"]);
+        peer.expect(b"getvar:max-fetch-size");
+        peer.send(&[b"OKAY0x3"]);
+        peer.expect(b"getvar:partition-size:boot");
+        peer.send(&[b"OKAY0x9"]);
+        peer.expect(b"fetch:boot:0x00000000:0x00000003");
+        peer.send(&[b"DATA00000003", b"abc", b"OKAY"]);
+        peer.expect(b"fetch:boot:0x00000003:0x00000003");
+        peer.send(&[b"DATA00000003", b"def", b"FAILsecond chunk rejected"]);
+        peer.expect_closed(); // In particular, no fetch for offset 6.
+    });
+    assert_eq!(output.status.code(), Some(1), "{output:?}");
+    assert!(String::from_utf8_lossy(&output.stderr).contains("second chunk rejected"), "{output:?}");
+    assert_eq!(std::fs::read(&destination).unwrap(), b"original image");
+    assert_eq!(std::fs::read_dir(&files.0).unwrap().count(), 1);
+}
+
+fn fetch_with_range_response(tag: &str, messages: &'static [&'static [u8]], eof: bool, marker: &str) {
+    let files = Files::new(tag);
+    let destination = files.path("fetch.bin");
+    let output = run_cli(&["fetch", "boot", &destination, "--offset", "0", "--size", "3"], move |mut peer| {
+        peer.expect(b"getvar:has-slot:boot");
+        peer.send(&[b"OKAYno"]);
+        peer.expect(b"getvar:max-fetch-size");
+        peer.send(&[b"OKAY0x3"]);
+        peer.expect(b"fetch:boot:0x00000000:0x00000003");
+        peer.send(messages);
+        if eof {
+            // Only half-close when it is the stimulus. A client that rejects
+            // a complete reply early may have already reset the socket.
+            peer.0.shutdown(std::net::Shutdown::Write).unwrap();
+        }
+        peer.expect_closed();
+    });
+    assert_eq!(output.status.code(), Some(1), "{tag}: {output:?}");
+    assert!(String::from_utf8_lossy(&output.stderr).contains(marker), "{tag}: {output:?}");
+    assert!(std::fs::read_dir(&files.0).unwrap().next().is_none(), "{tag}: failed fetch left output or staging file");
+}
+
+#[test]
+fn fetch_rejects_short_data_advertisement() {
+    fetch_with_range_response("fetch-short-data", &[b"DATA00000002", b"ab", b"OKAY"], false,
+                              "fetch returned 2 bytes, requested 3");
+}
+
+#[test]
+fn fetch_rejects_long_data_advertisement() {
+    fetch_with_range_response("fetch-long-data", &[b"DATA00000004", b"abcd", b"OKAY"], false,
+                              "fetch returned 4 bytes, requested 3");
+}
+
+#[test]
+fn fetch_rejects_truncated_payload() {
+    fetch_with_range_response("fetch-truncated", &[b"DATA00000003", b"ab"], true, "truncated payload");
+}
+
+#[test]
+fn fetch_needs_terminal_status_even_with_complete_payload() {
+    fetch_with_range_response("fetch-no-terminal", &[b"DATA00000003", b"abc"], true, "I/O error");
+}
+
+#[test]
+fn fetch_rejects_invalid_terminal_status() {
+    fetch_with_range_response("fetch-invalid-terminal", &[b"DATA00000003", b"abc", b"DATA00000001"], false,
+                              "unexpected terminal response");
+}
+
+#[test]
+fn fetch_rejects_extra_bytes_in_final_payload_frame() {
+    fetch_with_range_response("fetch-frame-tail", &[b"DATA00000003", b"abc!", b"OKAY"], false,
+                              "unconsumed payload");
+}
+
+#[test]
+fn offset_only_fetch_cannot_exceed_device_limit() {
+    let files = Files::new("fetch-offset-limit");
+    let destination = files.path("fetch.bin");
+    let output = run_cli(&["fetch", "boot", &destination, "--offset", "1"], |mut peer| {
+        peer.expect(b"getvar:has-slot:boot");
+        peer.send(&[b"OKAYno"]);
+        peer.expect(b"getvar:max-fetch-size");
+        peer.send(&[b"OKAY0x3"]);
+        peer.expect(b"fetch:boot:0x00000001");
+        peer.send(&[b"DATA00000004", b"abcd", b"OKAY"]);
+        peer.expect_closed();
+    });
+    assert_eq!(output.status.code(), Some(1), "{output:?}");
+    assert!(String::from_utf8_lossy(&output.stderr).contains("max-fetch-size"), "{output:?}");
+    assert!(std::fs::read_dir(&files.0).unwrap().next().is_none());
+}
+
+#[test]
+fn fetch_rejects_range_overflow_before_querying() {
+    let files = Files::new("fetch-overflow");
+    let destination = files.path("fetch.bin");
+    let output = run_cli(&["fetch", "boot", &destination, "--offset", "0xffffffffffffffff", "--size", "2"], |mut peer| {
+        peer.expect_closed();
+    });
+    assert_eq!(output.status.code(), Some(1), "{output:?}");
+    assert!(String::from_utf8_lossy(&output.stderr).contains("fetch range overflows"), "{output:?}");
+    assert!(std::fs::read_dir(&files.0).unwrap().next().is_none());
 }
 
 // --- A/B slot resolution (AOSP `do_for_partition`) -------------------------
@@ -454,10 +763,19 @@ fn erase_resolves_current_slot() {
         peer.send(&[b"OKAYyes"]);
         peer.expect(b"getvar:current-slot");
         peer.send(&[b"OKAYa"]);
+        // AOSP `erase` asks partition-type first; an ext4/f2fs answer prints
+        // the "Did you mean to fastboot format" warning (fastboot.cpp).
+        peer.expect(b"getvar:partition-type:boot_a");
+        peer.send(&[b"OKAYext4"]);
         peer.expect(b"erase:boot_a");
         peer.send(&[b"OKAYerased"]);
     });
     assert!(output.status.success(), "erase must target boot_a: {output:?}");
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains("******** Did you mean to fastboot format this ext4 partition?"),
+        "an ext4 partition-type must carry the AOSP warning: {output:?}"
+    );
 }
 
 #[test]
@@ -467,6 +785,8 @@ fn erase_fail_exits_nonzero_after_slot_resolution() {
         peer.send(&[b"OKAYyes"]);
         peer.expect(b"getvar:current-slot");
         peer.send(&[b"OKAYa"]);
+        peer.expect(b"getvar:partition-type:boot_a");
+        peer.send(&[b"OKAYraw"]);
         peer.expect(b"erase:boot_a");
         peer.send(&[b"INFOdiagnostic text", b"FAILterminal rejection"]);
         peer.expect_closed();
@@ -948,6 +1268,8 @@ fn erase_action_line_uses_the_aosp_status_column() {
         peer.send(&[b"OKAYyes"]);
         peer.expect(b"getvar:current-slot");
         peer.send(&[b"OKAYa"]);
+        peer.expect(b"getvar:partition-type:boot_a");
+        peer.send(&[b"OKAYraw"]);
         peer.expect(b"erase:boot_a");
         peer.send(&[b"OKAYerased"]);
     });

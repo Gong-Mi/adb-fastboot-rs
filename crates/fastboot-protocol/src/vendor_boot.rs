@@ -41,6 +41,22 @@ pub enum VendorBootError {
     DuplicateRamdiskName { name: String },
     #[error("vendor ramdisk name is not valid UTF-8 at entry {index}")]
     InvalidRamdiskName { index: usize },
+    #[error("a named vendor ramdisk requires vendor_boot v4")]
+    NamedRamdiskNeedsV4,
+    #[error("vendor ramdisk {0:?} was not found")]
+    RamdiskNotFound(String),
+    #[error("noncontiguous vendor ramdisk table at entry {index}: offset {actual}, expected {expected}")]
+    NoncontiguousRamdisk { index: usize, actual: u32, expected: u32 },
+    #[error("vendor ramdisk table covers {actual} bytes, header declares {expected}")]
+    IncompleteRamdiskTable { actual: u32, expected: u32 },
+    #[error("replacement {0} must not be empty")]
+    EmptyReplacement(&'static str),
+    #[error("sparse replacement {0} is not supported")]
+    SparseReplacement(&'static str),
+    #[error("vendor_boot layout does not fit: needs {needed} bytes before the footer, capacity {capacity}")]
+    RepackDoesNotFit { needed: usize, capacity: usize },
+    #[error("cannot reserve {0} bytes for the repacked vendor_boot image")]
+    AllocationFailed(usize),
     #[error("arithmetic overflow while calculating vendor_boot layout")]
     ArithmeticOverflow,
 }
@@ -171,6 +187,124 @@ impl<'a> VendorBootImage<'a> {
     pub fn ramdisk(&self) -> &'a [u8] { &self.data[self.offsets.ramdisk..self.offsets.ramdisk + self.header.vendor_ramdisk_size as usize] }
     pub fn dtb(&self) -> &'a [u8] { &self.data[self.offsets.dtb..self.offsets.dtb + self.header.dtb_size as usize] }
     pub fn bootconfig(&self) -> &'a [u8] { &self.data[self.offsets.bootconfig..self.offsets.bootconfig + self.header.bootconfig_size as usize] }
+}
+
+/// Repack a complete v3/v4 partition image, keeping its original length.
+/// `default` replaces the whole ramdisk; v4 then has one unnamed entry.
+/// For a named v4 fragment, only that fragment and the corresponding table
+/// extents change. DTB and bootconfig are opaque, not parsed or regenerated.
+/// This preserves an existing AVB footer as metadata; it does not sign the image.
+pub fn repack_vendor_ramdisk(
+    image: &[u8],
+    name: &str,
+    replacement: &[u8],
+    replacement_dtb: Option<&[u8]>,
+) -> Result<Vec<u8>, VendorBootError> {
+    use VendorBootError::*;
+    let length = |n: usize| u32::try_from(n).map_err(|_| ArithmeticOverflow);
+    for (label, bytes) in [("ramdisk", Some(replacement)), ("DTB", replacement_dtb)] {
+        if let Some(bytes) = bytes {
+            if bytes.is_empty() {
+                return Err(EmptyReplacement(label));
+            }
+            if bytes.starts_with(&crate::sparse::SPARSE_HEADER_MAGIC.to_le_bytes()) {
+                return Err(SparseReplacement(label));
+            }
+        }
+    }
+    let old = VendorBootImage::parse(image)?;
+    let fragment = if name == "default" {
+        None
+    } else {
+        if old.header.version != VendorBootVersion::V4 {
+            return Err(NamedRamdiskNeedsV4);
+        }
+        // AOSP repacks the table in order. Refuse inconsistent offsets
+        // rather than treating one entry's bytes as another fragment.
+        let mut offset = 0u32;
+        for (index, entry) in old.entries.iter().enumerate() {
+            if entry.ramdisk_offset != offset {
+                return Err(NoncontiguousRamdisk { index, actual: entry.ramdisk_offset, expected: offset });
+            }
+            offset = offset.checked_add(entry.ramdisk_size).ok_or(ArithmeticOverflow)?;
+        }
+        if offset != old.header.vendor_ramdisk_size {
+            return Err(IncompleteRamdiskTable { actual: offset, expected: old.header.vendor_ramdisk_size });
+        }
+        Some(old.entries.iter().position(|entry| entry.ramdisk_name == name)
+            .ok_or_else(|| RamdiskNotFound(name.to_owned()))?)
+    };
+    let replacement_len = length(replacement.len())?;
+    let mut header = old.header.clone();
+    header.vendor_ramdisk_size = if let Some(index) = fragment {
+        (header.vendor_ramdisk_size - old.entries[index].ramdisk_size)
+            .checked_add(replacement_len).ok_or(ArithmeticOverflow)?
+    } else {
+        if header.version == VendorBootVersion::V4 {
+            header.vendor_ramdisk_table_size = VENDOR_RAMDISK_TABLE_ENTRY_SIZE as u32;
+            header.vendor_ramdisk_table_entry_num = 1;
+        }
+        replacement_len
+    };
+    if let Some(dtb) = replacement_dtb {
+        header.dtb_size = length(dtb.len())?;
+    }
+    let new = section_offsets_for(&header)?;
+    let footer = image.len().checked_sub(64).filter(|&at| image[at..].starts_with(b"AVBf"));
+    let capacity = footer.unwrap_or(image.len());
+    let needed = old.offsets.end.max(new.end);
+    if needed > capacity {
+        return Err(RepackDoesNotFit { needed, capacity });
+    }
+
+    let mut output = Vec::new();
+    output.try_reserve_exact(image.len()).map_err(|_| AllocationFailed(image.len()))?;
+    output.resize(image.len(), 0);
+    output[..new.ramdisk].copy_from_slice(&image[..old.offsets.ramdisk]);
+    LittleEndian::write_u32(&mut output[24..28], header.vendor_ramdisk_size);
+    LittleEndian::write_u32(&mut output[2100..2104], header.dtb_size);
+
+    let ramdisk = &mut output[new.ramdisk..new.ramdisk + header.vendor_ramdisk_size as usize];
+    if let Some(index) = fragment {
+        let entry = &old.entries[index];
+        let start = entry.ramdisk_offset as usize;
+        let end = start + entry.ramdisk_size as usize;
+        let (prefix, rest) = ramdisk.split_at_mut(start);
+        let (middle, suffix) = rest.split_at_mut(replacement.len());
+        prefix.copy_from_slice(&old.ramdisk()[..start]);
+        middle.copy_from_slice(replacement);
+        suffix.copy_from_slice(&old.ramdisk()[end..]);
+    } else {
+        ramdisk.copy_from_slice(replacement);
+    }
+
+    if let Some(dtb) = replacement_dtb {
+        output[new.dtb..new.dtb + dtb.len()].copy_from_slice(dtb);
+    } else {
+        output[new.dtb..new.table].copy_from_slice(&image[old.offsets.dtb..old.offsets.table]);
+    }
+    if header.version == VendorBootVersion::V4 {
+        LittleEndian::write_u32(&mut output[2112..2116], header.vendor_ramdisk_table_size);
+        LittleEndian::write_u32(&mut output[2116..2120], header.vendor_ramdisk_table_entry_num);
+        if let Some(index) = fragment {
+            output[new.table..new.bootconfig].copy_from_slice(&image[old.offsets.table..old.offsets.bootconfig]);
+            let mut offset = 0u32;
+            for (i, old_entry) in old.entries.iter().enumerate() {
+                let start = new.table + i * VENDOR_RAMDISK_TABLE_ENTRY_SIZE;
+                let size = if i == index { replacement_len } else { old_entry.ramdisk_size };
+                LittleEndian::write_u32(&mut output[start..start + 4], size);
+                LittleEndian::write_u32(&mut output[start + 4..start + 8], offset);
+                offset += size; // Total is checked above.
+            }
+        } else {
+            LittleEndian::write_u32(&mut output[new.table..new.table + 4], replacement_len);
+        }
+        output[new.bootconfig..new.end].copy_from_slice(&image[old.offsets.bootconfig..old.offsets.end]);
+    }
+    if let Some(at) = footer {
+        output[at..].copy_from_slice(&image[at..]);
+    }
+    Ok(output)
 }
 
 fn section_offsets_for(h: &VendorBootHeader) -> Result<VendorBootSectionOffsets, VendorBootError> {
@@ -456,8 +590,55 @@ mod tests {
     }
     #[test]
     fn rejects_unsupported_entry_size_and_zero_page_size() {
-        let mut image = build_vendor_boot_v4_for_test(b"ramdisk", b"", b"", &[VendorRamdiskTableEntry::new(b"one", 7, 0)]); image[2120..2124].copy_from_slice(&32u32.to_le_bytes());
-        assert!(matches!(VendorBootImage::parse(&image), Err(VendorBootError::UnsupportedTableEntrySize(32)))); image[2120..2124].copy_from_slice(&64u32.to_le_bytes()); image[12..16].copy_from_slice(&0u32.to_le_bytes());
+        let mut image = build_vendor_boot_v4_for_test(
+            b"ramdisk", b"", b"", &[VendorRamdiskTableEntry::new(b"one", 7, 0)],
+        );
+        image[2120..2124].copy_from_slice(&32u32.to_le_bytes());
+        assert!(matches!(VendorBootImage::parse(&image), Err(VendorBootError::UnsupportedTableEntrySize(32))));
+        image[2120..2124].copy_from_slice(&(VENDOR_RAMDISK_TABLE_ENTRY_SIZE as u32).to_le_bytes());
+        image[12..16].copy_from_slice(&0u32.to_le_bytes());
         assert!(matches!(VendorBootImage::parse(&image), Err(VendorBootError::InvalidPageSize(0))));
+    }
+
+    #[test]
+    fn named_repack_shrinks_fragment_and_updates_following_offset() {
+        let first = VendorRamdiskTableEntry::new(b"one", 3, 1);
+        let mut second = VendorRamdiskTableEntry::new(b"two", 4, 2);
+        second.ramdisk_offset = 3;
+        second.board_id[7] = 0xdead_beef;
+        let image = build_vendor_boot_v4_for_test(
+            b"abcDEFG", b"dtb", b"config", &[first, second.clone()],
+        );
+
+        let new = repack_vendor_ramdisk(&image, "one", b"a", None).unwrap();
+        let parsed = VendorBootImage::parse(&new).unwrap();
+        assert_eq!(new.len(), image.len());
+        assert_eq!(parsed.ramdisk(), b"aDEFG");
+        assert_eq!(parsed.dtb(), b"dtb");
+        assert_eq!(parsed.bootconfig(), b"config");
+        assert_eq!(parsed.entries()[0].ramdisk_size, 1);
+        second.ramdisk_offset = 1;
+        assert_eq!(parsed.entries()[1], second);
+    }
+
+    #[test]
+    fn repack_refuses_to_overlap_partition_footer() {
+        let page = VENDOR_BOOT_PAGE_SIZE;
+        let mut image = VendorBootBuilder::new(VendorBootVersion::V3)
+            .ramdisk(b"original".to_vec()).build().unwrap();
+        image.resize(3 * page, 0);
+        let footer = image.len() - 64;
+        image[footer..footer + 4].copy_from_slice(b"AVBf");
+        let large = vec![3; page + 1];
+        assert!(matches!(
+            repack_vendor_ramdisk(&image, "default", &large, None),
+            Err(VendorBootError::RepackDoesNotFit { needed, capacity })
+                if needed == 3 * page && capacity == footer
+        ));
+
+        image[footer..].fill(0);
+        let new = repack_vendor_ramdisk(&image, "default", &large, None).unwrap();
+        assert_eq!(new.len(), 3 * page);
+        assert_eq!(VendorBootImage::parse(&new).unwrap().ramdisk(), large);
     }
 }
