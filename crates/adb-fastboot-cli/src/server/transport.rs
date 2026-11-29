@@ -9,14 +9,12 @@
 //! - `transport_registration` + events → callbacks on connect / disconnect / state change
 
 use std::net::SocketAddr;
-use std::net::TcpStream;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use adb_protocol::{
-    AdbMessageHeader, ADB_VERSION, A_AUTH, A_AUTH_TOKEN, A_CNXN, MAX_PAYLOAD_V2,
-    TcpTransport, Transport,
-};
+#[cfg(feature = "usb")]
+use adb_protocol::{AdbMessageHeader, ADB_VERSION, A_CNXN, MAX_PAYLOAD_V2};
+use adb_protocol::{TcpTransport, Transport};
 #[cfg(feature = "usb")]
 use adb_protocol::usb::UsbTransportAdapter;
 #[cfg(feature = "usb")]
@@ -145,6 +143,7 @@ impl TransportManager {
             model: None,
             device_name: None,
             transport_features: None,
+            tcp_requires_tls: false,
         });
         drop(reg);
         self.callbacks.fire_connected(&serial, &DeviceOrigin::Usb);
@@ -243,161 +242,92 @@ impl Default for TransportManager {
 // connect_to_remote — connect to a remote ADB device (TCP)
 // ---------------------------------------------------------------------------
 
-/// Connect to a remote ADB daemon at `addr`, perform the CNXN handshake,
-/// parse the device banner for features, and register the device in the
-/// transport registry.
-///
-/// Mirrors AOSP `transport.cpp` → `connect_to_remote()`.
-///
-/// `serial_override` is the human-readable serial (e.g. "localhost:5555").
-/// When empty, `addr.to_string()` is used.
-///
-/// Returns the connected `Box<dyn Transport>` on success.
+/// Authenticate and publish the final serial and fresh transport ID together.
+/// A monitor may change only the generation it registered.
 pub(crate) fn connect_to_remote(
     addr: SocketAddr,
+    serial: &str,
     registry: &Arc<Mutex<TransportRegistry>>,
-) -> Result<Box<dyn Transport>, String> {
-    // 1. Open TCP connection
-    eprintln!("[adb-debug] connect_to_remote: connecting to {addr}...");
-    let stream = TcpStream::connect(addr)
-        .map_err(|e| format!("cannot connect to device at {addr}: {e}"))?;
-    let _ = stream.set_nodelay(true);
-    let mut transport: Box<dyn Transport> = Box::new(TcpTransport::from_stream(stream));
-    eprintln!("[adb-debug] connect_to_remote: connected, sending CNXN...");
-
-    // 2. Send CNXN probe (AOSP: connect_to_remote sends A_CNXN)
-    let probe = b"host::";
-    let cnxn = AdbMessageHeader::new(A_CNXN, ADB_VERSION, MAX_PAYLOAD_V2, probe);
-    transport
-        .send_message(&cnxn, probe)
-        .map_err(|e| format!("CNXN probe failed: {e}"))?;
-
-    // 3. Handle AUTH handshake if required
-    let auth = crate::client::auth::default_auth();
-    let mut sent_signature = false;
-    let mut sent_public_key = false;
-
-    let (_resp_hdr, payload) = loop {
-        let (resp_hdr, payload) = transport
-            .recv_message()
-            .map_err(|e| format!("CNXN response failed: {e}"))?;
-
-        if resp_hdr.command == A_CNXN {
-            break (resp_hdr, payload);
-        }
-
-        if resp_hdr.command != A_AUTH {
-            return Err(format!(
-                "expected A_CNXN or A_AUTH from adbd at {addr}, got cmd={:#010x}",
-                resp_hdr.command
-            ));
-        }
-
-        // Handle AUTH loop
-        if resp_hdr.arg0 != A_AUTH_TOKEN {
-            return Err(format!(
-                "Unsupported AUTH request type from {addr}: {}",
-                resp_hdr.arg0
-            ));
-        }
-        if payload.len() != 20 {
-            return Err(format!(
-                "Invalid ADB AUTH token length from {addr}: {}",
-                payload.len()
-            ));
-        }
-
-        let (auth_hdr, auth_payload) = if !sent_signature {
-            sent_signature = true;
-            auth.make_signature_message(&payload)
-                .map_err(|e| format!("signature failed: {e}"))?
-        } else if !sent_public_key {
-            sent_public_key = true;
-            auth.make_rsakey_message()
-                .map_err(|e| format!("rsakey failed: {e}"))?
-        } else {
-            return Err(
-                "adbd rejected the ADB RSA key after signature and public-key exchange"
-                    .to_string(),
-            );
-        };
-
-        transport
-            .send_message(&auth_hdr, &auth_payload)
-            .map_err(|e| format!("AUTH send failed: {e}"))?;
-    };
-
-    // Persist public key on Android host
-    #[cfg(target_os = "android")]
-    if sent_public_key {
-        let _ = crate::client::auth::persist_adb_pubkey(auth);
+) -> Result<(u64, Box<dyn Transport>), String> {
+    let raw = TcpTransport::connect_timeout(addr, TRANSPORT_CONNECT_TIMEOUT)
+        .map_err(|error| format!("cannot connect to device at {addr}: {error}"))?;
+    let (info, mut transport) = super::bridge::authenticated_tcp(Box::new(raw), false)?;
+    // The registration connection is not a service mux. Its monitor discards
+    // unsolicited bytes and only observes EOF and registration liveness.
+    transport.inner_tcp_mut().ok_or("registration transport lost TCP controls")?
+        .set_read_timeout(Some(Duration::from_millis(200)))
+        .map_err(|error| error.to_string())?;
+    let mut reg = registry.lock().map_err(|error| format!("registry lock: {error}"))?;
+    if reg.find_by_serial(serial).is_some_and(|device| device.origin == DeviceOrigin::Usb) {
+        return Err(format!("device '{serial}' already belongs to USB"));
     }
-
-    // 4. Parse banner for features / product / model / device
-    let serial = addr.to_string();
-    if !payload.is_empty() {
-        let banner = String::from_utf8_lossy(&payload);
-        {
-            let mut reg = registry.lock().map_err(|e| format!("registry lock: {e}"))?;
-            reg.upsert_tcp_device(addr, serial.clone());
-            if let Some(dev) = reg.devices.iter_mut().find(|d| d.serial == serial) {
-                dev.transport_features = Some(banner.to_string());
-                // Parse CNXN banner properties (e.g. "device::product=X;model=Y;device=Z")
-                for part in banner.trim().split(';') {
-                    if let Some(eq_pos) = part.find('=') {
-                        let key = &part[..eq_pos];
-                        let val = &part[eq_pos + 1..];
-                        let key_trimmed = key.rsplit(':').next().unwrap_or(key);
-                        match key_trimmed {
-                            "product" => dev.product = Some(val.to_string()),
-                            "model" => dev.model = Some(val.to_string()),
-                            "device" => dev.device_name = Some(val.to_string()),
-                            _ => {}
-                        }
-                    }
-                }
+    // An earlier select by this serial must not follow a replacement, even
+    // if the endpoint or banner is reused. Allocate a new ID for each CNXN.
+    reg.remove_device(serial);
+    reg.upsert_tcp_device(addr, serial.to_string());
+    let device = reg.devices.last_mut().ok_or("TCP device was not registered")?;
+    debug_assert_eq!(device.serial, serial);
+    device.tcp_requires_tls = info.uses_tls;
+    device.transport_features = Some(info.banner.clone());
+    for property in info.banner.trim_end_matches('\0').split(';') {
+        if let Some((name, value)) = property.split_once('=') {
+            match name.rsplit(':').next().unwrap_or(name) {
+                "ro.product.name" | "product" => device.product = Some(value.into()),
+                "ro.product.model" | "model" => device.model = Some(value.into()),
+                "ro.product.device" | "device" => device.device_name = Some(value.into()),
+                _ => {}
             }
         }
-    } else {
-        let mut reg = registry.lock().map_err(|e| format!("registry lock: {e}"))?;
-        reg.upsert_tcp_device(addr, serial);
     }
+    Ok((device.transport_id, transport))
+}
 
-    eprintln!("[adb-server] Connected to {addr}");
-    Ok(transport)
+pub(crate) fn watch_tcp_registration(
+    id: u64,
+    mut transport: Box<dyn Transport>,
+    registry: Arc<Mutex<TransportRegistry>>,
+    running: Arc<std::sync::atomic::AtomicBool>,
+) {
+    use std::io::ErrorKind;
+    let mut bytes = [0u8; 4096];
+    while running.load(std::sync::atomic::Ordering::Acquire) {
+        // Don't hold the registry lock across blocking socket I/O. The read
+        // timeout bounds monitor disposal when disconnect/replacement wins.
+        if !registry.lock().is_ok_and(|reg| reg.find_by_transport_id(id).is_some()) {
+            return;
+        }
+        match transport.read(&mut bytes) {
+            Ok(0) => break,
+            Ok(_) => continue,
+            Err(error) if matches!(error.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut | ErrorKind::Interrupted) => continue,
+            Err(_) => break,
+        }
+    }
+    if let Ok(mut reg) = registry.lock() {
+        if let Some(device) = reg.devices.iter_mut().find(|device| device.transport_id == id) {
+            device.state = DeviceState::Offline;
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------
 // connect_usb_device — open and fully authenticate a USB ADB device
 // ---------------------------------------------------------------------------
 
-/// Open a USB ADB device, perform the full AUTH/CNXN handshake (RSA
-/// SIGNATURE + RSAKEY), and register the device in the transport registry.
-///
-/// Mirrors AOSP USB transport connection logic in `transport_usb.cpp`.
-///
-/// Only available with `--features usb`.
+/// Open the exact registered USB attachment and perform AUTH/CNXN on its
+/// one claimed URB owner. Publish the banner only after validating the slot.
 #[cfg(feature = "usb")]
-pub(crate) fn connect_usb_device(
-    serial: &str,
-    registry: &Arc<Mutex<TransportRegistry>>,
-) -> Result<Box<dyn Transport>, String> {
+pub(super) fn connect_usb_device(
+    candidate: adb_protocol::usb_android::DeviceCandidate,
+) -> Result<(String, Box<dyn Transport>), String> {
     use adb_protocol::{A_AUTH, A_AUTH_TOKEN};
+    use adb_protocol::usb_android::urb_transport::UrbFrameTransport;
 
-    // 1. Open USB device
-    let usb_dev = UsbfsAdbDevice::open_by_serial(serial)
-        .map_err(|e| format!("cannot open USB device '{serial}': {e}"))?;
-    let transport = UsbTransportAdapter::new(usb_dev);
-    let mut t: Box<dyn Transport> = Box::new(transport);
-
-    // 2. Load ADB host auth key (same pattern as models.rs ensure_usb_auth)
-    let auth = crate::client::auth::default_auth();
-
-    // 3. Perform AUTH/CNXN handshake
-    let cnxn_payload = b"host::";
-    let cnxn_hdr = AdbMessageHeader::new(A_CNXN, ADB_VERSION, MAX_PAYLOAD_V2, cnxn_payload);
-
-    t.send_message(&cnxn_hdr, cnxn_payload)
+    let usb = candidate.open().map_err(|e| format!("cannot open selected USB attachment: {e}"))?;
+    let mut t: Box<dyn Transport> = Box::new(UrbFrameTransport::new(usb.into_urb_owner()));
+    let cnxn_payload = adb_protocol::host_cnxn_payload();
+    let cnxn_hdr = AdbMessageHeader::new(A_CNXN, ADB_VERSION, MAX_PAYLOAD_V2, &cnxn_payload);
+    t.send_message(&cnxn_hdr, &cnxn_payload)
         .map_err(|e| format!("CNXN send failed: {e}"))?;
 
     let (mut resp_hdr, mut payload) = t
@@ -418,6 +348,7 @@ pub(crate) fn connect_usb_device(
             ));
         }
 
+        let auth = crate::client::auth::default_auth();
         let (auth_hdr, auth_payload) = if !sent_signature {
             sent_signature = true;
             auth.make_signature_message(&payload)
@@ -448,38 +379,9 @@ pub(crate) fn connect_usb_device(
         ));
     }
 
-    // 4. Parse CNXN banner for features
-    let banner = String::from_utf8_lossy(&payload);
-    {
-        let mut reg = registry.lock().map_err(|e| format!("registry lock: {e}"))?;
-        if let Some(dev) = reg.devices.iter_mut().find(|d| d.serial == serial) {
-            dev.state = DeviceState::Device;
-            dev.transport_features = Some(banner.to_string());
-            // Parse CNXN banner properties (e.g. "device::product=X;model=Y;device=Z")
-            for part in banner.trim().split(';') {
-                if let Some(eq_pos) = part.find('=') {
-                    let key = &part[..eq_pos];
-                    let val = &part[eq_pos + 1..];
-                    let key_trimmed = key.rsplit(':').next().unwrap_or(key);
-                    match key_trimmed {
-                        "product" => dev.product = Some(val.to_string()),
-                        "model" => dev.model = Some(val.to_string()),
-                        "device" => dev.device_name = Some(val.to_string()),
-                        _ => {}
-                    }
-                }
-            }
-        }
-    }
-
-    // 5. Persist public key on Android so subsequent SIGNATURE-only auth works
-    #[cfg(target_os = "android")]
-    if sent_public_key {
-        let _ = crate::client::auth::persist_adb_pubkey(auth);
-    }
-
-    eprintln!("[adb-server] USB device '{serial}' authenticated");
-    Ok(t)
+    // A host authorization exchange must not install a key in the local
+    // Android adbd. The peer, if it requested AUTH, owns authorization.
+    Ok((String::from_utf8_lossy(&payload).into_owned(), t))
 }
 
 // ---------------------------------------------------------------------------
@@ -635,6 +537,7 @@ pub(crate) fn refresh_usb_devices(manager: &TransportManager) {
                     model: None,
                     device_name: None,
                     transport_features: None,
+                    tcp_requires_tls: false,
                 });
             }
             manager.callbacks.fire_connected(&serial, &DeviceOrigin::Usb);
@@ -954,8 +857,8 @@ impl ReconnectHandler {
             }
 
             // Attempt reconnection
-            match connect_to_remote(entry.addr, registry) {
-                Ok(_transport) => {
+            match connect_to_remote(entry.addr, &entry.serial, registry) {
+                Ok((_id, _transport)) => {
                     eprintln!(
                         "[adb-reconnect] Reconnected to {} (attempt {})",
                         entry.serial, entry.retry_count + 1
@@ -1081,6 +984,7 @@ mod tests {
                 model: None,
                 device_name: None,
                 transport_features: None,
+                tcp_requires_tls: false,
             });
         }
         let result = acquire_transport("test", &registry);
@@ -1109,6 +1013,7 @@ mod tests {
                 model: None,
                 device_name: None,
                 transport_features: None,
+                tcp_requires_tls: false,
             });
         }
         let (dev, _) = acquire_transport_by_id(42, &registry).unwrap();

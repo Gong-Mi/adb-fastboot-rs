@@ -29,6 +29,7 @@ pub mod host_command;
 pub mod mdns;
 pub mod console;
 pub mod adb_install;
+pub(crate) mod install_routing;
 pub mod adb_wifi;
 pub mod bugreport;
 pub mod detach;

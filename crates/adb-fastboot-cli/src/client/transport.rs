@@ -13,7 +13,7 @@ use adb_protocol::{
 #[cfg(target_os = "android")]
 use crate::persist_adb_pubkey;
 
-const ADBD_PORT: u16 = 5555;
+pub const ADBD_PORT: u16 = 5555;
 const ADB_SERVER_PORT: u16 = 5037;
 
 pub fn resolve_target_addr(serial: Option<&str>, default_port: u16) -> String {
@@ -30,6 +30,7 @@ pub fn resolve_target_addr(serial: Option<&str>, default_port: u16) -> String {
 #[derive(Debug, Clone)]
 pub struct DeviceInfo {
     pub banner: String,
+    pub uses_tls: bool,
 }
 
 /// Open ADB transport to a device.
@@ -98,6 +99,15 @@ pub fn connect_and_handshake_with_tls_upgrade<T: Transport + 'static>(
     cnxn_payload: &[u8],
     auth: &adb_protocol::AdbAuth,
 ) -> Result<(DeviceInfo, Box<dyn Transport>), Box<dyn std::error::Error>> {
+    connect_and_handshake_with_tls_policy(transport, cnxn_payload, auth, false)
+}
+
+pub(crate) fn connect_and_handshake_with_tls_policy<T: Transport + 'static>(
+    transport: T,
+    cnxn_payload: &[u8],
+    auth: &adb_protocol::AdbAuth,
+    require_tls: bool,
+) -> Result<(DeviceInfo, Box<dyn Transport>), Box<dyn std::error::Error>> {
     let mut transport: Box<dyn Transport> = Box::new(transport);
     let mut responder = adb_protocol::AuthResponder::single(auth.clone());
     let cnxn_hdr = AdbMessageHeader::new(A_CNXN, ADB_VERSION, MAX_PAYLOAD_V2, cnxn_payload);
@@ -105,6 +115,9 @@ pub fn connect_and_handshake_with_tls_upgrade<T: Transport + 'static>(
 
     loop {
         let (resp_hdr, payload) = transport.recv_message()?;
+        if require_tls && resp_hdr.command != A_STLS {
+            return Err("selected transport requires TLS (A_STLS); refusing plaintext handshake".into());
+        }
         match resp_hdr.command {
             A_CNXN => {
                 #[cfg(target_os = "android")]
@@ -114,6 +127,7 @@ pub fn connect_and_handshake_with_tls_upgrade<T: Transport + 'static>(
                 return Ok((
                     DeviceInfo {
                         banner: String::from_utf8_lossy(&payload).into(),
+                        uses_tls: false,
                     },
                     transport,
                 ));
@@ -138,6 +152,7 @@ pub fn connect_and_handshake_with_tls_upgrade<T: Transport + 'static>(
                     return Ok((
                         DeviceInfo {
                             banner: String::from_utf8_lossy(&banner).into(),
+                            uses_tls: true,
                         },
                         transport,
                     ));

@@ -18,6 +18,8 @@ pub mod adb_trace;
 pub mod adb_utils;
 pub mod apacket_reader;
 pub mod bridge;
+mod binding;
+mod duplex;
 pub mod fdevent;
 pub mod forward;
 pub mod handler;
@@ -32,6 +34,8 @@ pub mod sysdeps_unix;
 pub mod transport;
 pub mod transport_fd;
 pub mod types;
+#[cfg(feature = "usb")]
+mod usb_relay;
 pub mod watcher;
 
 // Re-export all items for backward compatibility within the crate.

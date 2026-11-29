@@ -7,7 +7,6 @@ use clap::{Parser, Subcommand};
 use adb_protocol::{
     AdbAuth, AdbMessageHeader, AdbServerTransport, TcpTransport, Transport,
     A_CLSE, A_OPEN,
-    build_sync_send_req, build_sync_data_chunk, build_sync_done,
     host_cnxn_payload,
 };
 
@@ -60,9 +59,12 @@ fn resolve_server_port(port_flag: Option<u16>, listen_flag: Option<&str>) -> u16
     ADB_SERVER_PORT
 }
 
-/// This CLI currently resolves only local ADB server sockets. Reject a
-/// non-local explicit address for SYNC rather than silently using localhost.
-fn validate_sync_server_scope(port: Option<u16>, listen: Option<&str>) -> Result<(), String> {
+/// Refuse an unsupported server spec instead of using its port on localhost.
+fn validate_local_server_scope(
+    port: Option<u16>,
+    listen: Option<&str>,
+    command: &str,
+) -> Result<(), String> {
     let env_spec = std::env::var("ADB_SERVER_SOCKET").ok();
     let spec = if port.is_some() { None } else { listen.or(env_spec.as_deref()) };
     if let Some(spec) = spec {
@@ -72,7 +74,7 @@ fn validate_sync_server_scope(port: Option<u16>, listen: Option<&str>) -> Result
             None => ("", rest),
         };
         if !matches!(host, "" | "localhost" | "127.0.0.1") || port_str.parse::<u16>().is_err() {
-            return Err(format!("SYNC does not support this ADB server socket: {spec}"));
+            return Err(format!("{command} does not support this ADB server socket: {spec}"));
         }
     }
     Ok(())
@@ -329,7 +331,7 @@ pub enum Commands {
     Usb,
     /// Show log output from device
     Logcat {
-        #[arg(default_value = "logcat", trailing_var_arg = true)]
+        #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
         args: Vec<String>,
     },
     /// Generate a bugreport and save to file
@@ -1111,8 +1113,66 @@ fn run_wait_for(
     Ok(())
 }
 
+fn open_routed_target(
+    cli: &Cli,
+    server_addr: &str,
+) -> Result<client::install_routing::RoutedTransport, Box<dyn std::error::Error>> {
+    validate_local_server_scope(cli.port, cli.transport.as_deref(), "Device routing")?;
+    let require_server = cli.port.is_some()
+        || cli.transport.is_some()
+        || std::env::var_os("ADB_SERVER_SOCKET").is_some()
+        || std::env::var_os("ANDROID_ADB_SERVER_PORT").is_some();
+    client::install_routing::RoutedTransport::open(
+        server_addr, cli.serial.as_deref(), cli.d, require_server,
+    )
+}
+
+fn run_routed_shell(
+    cli: &Cli,
+    server_addr: &str,
+    command: &str,
+    capture: bool,
+) -> Result<Option<Vec<u8>>, Box<dyn std::error::Error>> {
+    let mut routed = open_routed_target(cli, server_addr)?;
+    let features = adb_protocol::parse_banner_features(&routed.banner());
+    if !adb_protocol::can_use_feature(&features, "shell_v2") {
+        return Err("selected device does not support shell_v2".into());
+    }
+    shell::run_shell(routed.transport(), command, capture)
+}
+
+// AOSP stops parsing host options at `logcat`. In particular the later
+// `-d` is logcat's dump flag, not the host's USB selector. Keep Clap's
+// inherited globals for other subcommands and fence only this raw tail.
+fn arguments_with_logcat_boundary(mut args: Vec<std::ffi::OsString>) -> Vec<std::ffi::OsString> {
+    let mut takes_next = false;
+    for index in 1..args.len() {
+        if std::mem::take(&mut takes_next) {
+            continue;
+        }
+        let Some(arg) = args[index].to_str() else { break; };
+        match arg {
+            "logcat" => {
+                if args.get(index + 1).is_some_and(|next| next != "--") {
+                    args.insert(index + 1, "--".into());
+                }
+                break;
+            }
+            "--serial" | "--listen" => takes_next = true,
+            "--" => break,
+            arg if arg.starts_with("--") => {},
+            arg if arg.starts_with('-') => {
+                // -d may be grouped with a short option that takes a value.
+                takes_next = matches!(arg[1..].trim_start_matches('d'), "s" | "L" | "P");
+            }
+            _ => break,
+        }
+    }
+    args
+}
+
 fn main() -> Result<(), Box<dyn std::error::Error>> {
-    let cli = Cli::parse();
+    let cli = Cli::parse_from(arguments_with_logcat_boundary(std::env::args_os().collect()));
     let addr = resolve_target_addr(cli.serial.as_deref(), ADBD_PORT);
     let server_port = resolve_server_port(cli.port, cli.transport.as_deref());
     let server_addr = format!("127.0.0.1:{server_port}");
@@ -1464,7 +1524,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             }
         }
         Commands::Push { local, remote, sync, algorithm, no_compress } => {
-            validate_sync_server_scope(cli.port, cli.transport.as_deref())?;
+            validate_local_server_scope(cli.port, cli.transport.as_deref(), "SYNC")?;
             let serial = cli.serial.as_deref();
             let compression = sync_compression_option(algorithm.as_deref(), *no_compress)?;
             let result = if cli.d && serial.is_none() {
@@ -1484,7 +1544,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             }
         }
         Commands::Pull { remote, local, preserve, algorithm, no_compress } => {
-            validate_sync_server_scope(cli.port, cli.transport.as_deref())?;
+            validate_local_server_scope(cli.port, cli.transport.as_deref(), "SYNC")?;
             let serial = cli.serial.as_deref();
             let compression = sync_compression_option(algorithm.as_deref(), *no_compress)?;
             let result = if cli.d && serial.is_none() {
@@ -1634,40 +1694,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             } else {
                 client::adb_install::CmdlineIncremental::None
             };
-            let transport = TcpTransport::connect_timeout(
-                &direct_tcp_only_target(cli.serial.as_deref(), cli.d)?, Duration::from_secs(3))
-                .map_err(|error| format!("Cannot connect to adbd at {addr}: {error}"))?;
-            let cnxn_payload = host_cnxn_payload();
-            let (device_info, mut transport) = connect_and_handshake_with_tls_upgrade(
-                transport,
-                &cnxn_payload,
-                default_auth(),
-            )?;
-
-            // AOSP calculate_install_mode (adb_install.cpp:353-415): pick the
-            // primary mode and optional fallback; the incremental-by-default
-            // path consults the abb_exec, env and device-setting gates.
+            let mut routed = open_routed_target(&cli, &server_addr)?;
             let best_mode = client::adb_install::select_install_mode(
-                &device_info.banner,
-                client::adb_install::InstallModeRequest::Auto,
+                &routed.banner(), client::adb_install::InstallModeRequest::Auto,
             )?;
-            let env_value = std::env::var("ADB_INSTALL_DEFAULT_INCREMENTAL").ok();
-            let (primary, fallback) = match client::adb_install::calculate_install_mode(
-                mode_from_args,
-                incremental_request,
-                client::adb_install::abb_exec_supported(&device_info.banner),
-                env_value,
-                best_mode,
-                || match client::adb_install::probe_incremental_default_disabled(&mut transport) {
-                    Ok(value) => value,
-                    Err(message) => {
-                        eprintln!(
-                            "adb: retrieving the default device installation mode failed: {message}"
-                        );
-                        None
-                    }
-                },
-            ) {
+            let (primary, fallback) = match routed.select_mode(mode_from_args, incremental_request) {
                 Ok(plan) => plan,
                 Err(message) => {
                     eprintln!("{message}");
@@ -1687,15 +1718,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             if mode == client::adb_install::InstallMode::Incremental {
                 let silent = fallback.is_some();
                 let files: [&Path; 1] = [apk_path];
-                match run_incremental_attempt(&mut transport, &files, silent, *wait) {
+                match run_incremental_attempt(routed.transport(), &files, silent, *wait) {
                     Ok(()) => return Ok(()),
                     Err(None) => {
-                        // AOSP's fallback install opens its own connection
-                        // (`send_command` → `adb_connect`); mirror that so
-                        // the consumed incremental connection is left behind.
                         mode = fallback.expect("silent attempts carry a fallback");
-                        let (_, fresh) = fresh_transport(&addr)?;
-                        transport = fresh;
+                        routed.reconnect()?;
                     }
                     Err(Some(message)) => {
                         eprintln!("adb: {message}");
@@ -1712,24 +1739,24 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             match mode {
                 client::adb_install::InstallMode::Streamed => {
                     println!("Performing Streamed Install");
-                    let cmd_transport = client::adb_install::CommandTransport::from_banner(&device_info.banner);
-                    let output = client::adb_install::install_apk_streamed(
-                        &mut transport,
-                        apk_path,
-                        &options,
-                        cmd_transport,
-                        &device_info.banner,
-                    )?;
+                    let cmd_transport = routed.command_transport();
+                    let banner = routed.banner();
+                    let output = if routed.is_server() {
+                        client::install_routing::server_stream_install(
+                            routed.transport(), apk_path, &options, cmd_transport, &banner,
+                        )?
+                    } else {
+                        client::adb_install::install_apk_streamed(
+                            routed.transport(), apk_path, &options, cmd_transport, &banner,
+                        )?
+                    };
                     println!("[adb-rs] Streamed install succeeded: {}", output.trim());
                 }
                 client::adb_install::InstallMode::Push => {
                     println!("Performing Push Install");
                     let mut printer = client::line_printer::LinePrinter::new();
                     client::adb_install::install_apk(
-                        &mut transport,
-                        apk_path,
-                        &options,
-                        &mut printer,
+                        routed.transport(), apk_path, &options, &mut printer,
                     )?;
                     println!("[adb-rs] Push install succeeded");
                 }
@@ -1751,12 +1778,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 return Err(format!("APK(s) not found: {}", missing.join(", ")).into());
             }
 
-            let transport = TcpTransport::connect_timeout(
-                &direct_tcp_only_target(cli.serial.as_deref(), cli.d)?, Duration::from_secs(3))
-                .map_err(|error| format!("Cannot connect to adbd at {addr}: {error}"))?;
-            let cnxn_payload = host_cnxn_payload();
-            let (device_info, mut transport) =
-                connect_and_handshake_with_tls_upgrade(transport, &cnxn_payload, default_auth())?;
+            let mut routed = open_routed_target(&cli, &server_addr)?;
 
             // AOSP install_multiple_app (adb_install.cpp:680-717): same
             // mode resolution as `install` (no mode flags on this command).
@@ -1767,27 +1789,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             } else {
                 client::adb_install::CmdlineIncremental::None
             };
-            let best_mode = client::adb_install::select_install_mode(
-                &device_info.banner,
-                client::adb_install::InstallModeRequest::Auto,
-            )?;
-            let env_value = std::env::var("ADB_INSTALL_DEFAULT_INCREMENTAL").ok();
-            let (primary, fallback) = match client::adb_install::calculate_install_mode(
-                None,
-                incremental_request,
-                client::adb_install::abb_exec_supported(&device_info.banner),
-                env_value,
-                best_mode,
-                || match client::adb_install::probe_incremental_default_disabled(&mut transport) {
-                    Ok(value) => value,
-                    Err(message) => {
-                        eprintln!(
-                            "adb: retrieving the default device installation mode failed: {message}"
-                        );
-                        None
-                    }
-                },
-            ) {
+            let (primary, fallback) = match routed.select_mode(None, incremental_request) {
                 Ok(plan) => plan,
                 Err(message) => {
                     eprintln!("{message}");
@@ -1798,12 +1800,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             let mut mode = primary;
             if mode == client::adb_install::InstallMode::Incremental {
                 let silent = fallback.is_some();
-                match run_incremental_attempt(&mut transport, &apk_paths, silent, *wait) {
+                match run_incremental_attempt(routed.transport(), &apk_paths, silent, *wait) {
                     Ok(()) => return Ok(()),
                     Err(None) => {
                         mode = fallback.expect("silent attempts carry a fallback");
-                        let (_, fresh) = fresh_transport(&addr)?;
-                        transport = fresh;
+                        routed.reconnect()?;
                     }
                     Err(Some(message)) => {
                         eprintln!("adb: {message}");
@@ -1818,12 +1819,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 reinstall: true,
                 ..Default::default()
             };
+            let banner = routed.banner();
             client::adb_install::install_multiple(
-                &mut transport,
+                routed.transport(),
                 &apk_paths,
                 &options,
                 &mut printer,
-                &device_info.banner,
+                &banner,
             )?;
             println!("[adb-rs] Install-multiple succeeded");
         }
@@ -1833,19 +1835,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 return Err("No APK files specified".into());
             }
 
-            let transport = TcpTransport::connect_timeout(
-                &direct_tcp_only_target(cli.serial.as_deref(), cli.d)?, Duration::from_secs(3))
-                .map_err(|error| format!("Cannot connect to adbd at {addr}: {error}"))?;
-            let cnxn_payload = host_cnxn_payload();
-            let (device_info, mut transport) = connect_and_handshake_with_tls_upgrade(
-                transport,
-                &cnxn_payload,
-                default_auth(),
-            )?;
+            let mut routed = open_routed_target(&cli, &server_addr)?;
+            let banner = routed.banner();
             client::adb_install::install_multi_package(
-                &mut transport,
+                routed.transport(),
                 &apks,
-                &device_info.banner,
+                &banner,
                 &client::adb_install::InstallOptions::default(),
                 staged_ready_timeout.as_deref(),
             )?;
@@ -1853,65 +1848,37 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
 
         Commands::Uninstall { package } => {
-            let transport = TcpTransport::connect_timeout(
-                &direct_tcp_only_target(cli.serial.as_deref(), cli.d)?, Duration::from_secs(3))
-                .map_err(|e| format!("Cannot connect to adbd at {addr}: {e}"))?;
-            let (_info, mut transport) = connect_and_handshake_with_tls_upgrade(
-                transport,
-                &host_cnxn_payload(),
-                default_auth(),
-            )?;
+            let mut routed = open_routed_target(&cli, &server_addr)?;
 
-            let cmd = format!("pm uninstall {package}");
-            let result = shell::run_shell(&mut transport, &cmd, true)?;
-            let output = result.unwrap_or_default();
-            let output_str = String::from_utf8_lossy(&output).trim().to_string();
-
-            if output_str.contains("Success") {
-                println!("Success\n[adb-rs] Uninstalled {package}");
-            } else if output_str.is_empty() {
-                println!("[adb-rs] Uninstall completed (no output)");
+            let output_str = if routed.is_server() {
+                let args = vec!["uninstall".to_owned(), package.clone()];
+                let command_transport = routed.command_transport();
+                client::install_routing::server_command(
+                    routed.transport(), command_transport, &args,
+                )?
             } else {
-                println!("{output_str}");
+                let cmd = format!("pm uninstall {}", adb_protocol::escape_arg(package));
+                let result = shell::run_shell(routed.transport(), &cmd, true)?;
+                String::from_utf8_lossy(&result.unwrap_or_default()).trim().to_string()
+            };
+            let output_str = output_str.trim();
+            if output_str.is_empty() {
+                return Err("package manager closed without an uninstall status".into());
             }
+            let status = output_str.lines().next().unwrap_or_default();
+            if status != "Success" && !status.starts_with("Success ") {
+                return Err(format!("uninstall failed: {output_str}").into());
+            }
+            println!("Success\n[adb-rs] Uninstalled {package}");
         }
 
         Commands::Logcat { args } => {
-            let transport = TcpTransport::connect_timeout(
-                &direct_tcp_only_target(cli.serial.as_deref(), cli.d)?, Duration::from_secs(3))
-                .map_err(|e| format!("Cannot connect to adbd at {addr}: {e}"))?;
-            let (_info, mut transport) = connect_and_handshake_with_tls_upgrade(
-                transport,
-                &host_cnxn_payload(),
-                default_auth(),
-            )?;
-
-            let logcat_cmd = if args.is_empty() {
-                "logcat".to_string()
-            } else {
-                format!("logcat {}", args.join(" "))
-            };
-            let dest = shell::shell_service_string(shell::local_term().as_deref(), "raw", &logcat_cmd);
-            let (local_id, remote_id) = protocol::open_service(&mut transport, &dest, 1)?;
-            shell::stream_shell_v2(&mut transport, local_id, remote_id, false)?;
+            run_routed_shell(&cli, &server_addr, &shell::logcat_command(args), false)?;
         }
 
         Commands::Bugreport { path } => {
-            let transport = TcpTransport::connect_timeout(
-                &direct_tcp_only_target(cli.serial.as_deref(), cli.d)?, Duration::from_secs(3))
-                .map_err(|e| format!("Cannot connect to adbd at {addr}: {e}"))?;
-            let (_info, mut transport) = connect_and_handshake_with_tls_upgrade(
-                transport,
-                &host_cnxn_payload(),
-                default_auth(),
-            )?;
-
-            let dest = shell::shell_service_string(shell::local_term().as_deref(), "raw", "bugreport");
-            println!("[adb-rs] Capturing bugreport from {addr} ...");
-            let (local_id, remote_id) = protocol::open_service(&mut transport, &dest, 1)?;
-            let captured = shell::stream_shell_v2(&mut transport, local_id, remote_id, true)?;
-            let data = captured.unwrap_or_default();
-
+            println!("[adb-rs] Capturing bugreport ...");
+            let data = run_routed_shell(&cli, &server_addr, "bugreport", true)?.unwrap_or_default();
             let out_path = path.as_deref().unwrap_or("bugreport.zip");
             std::fs::write(out_path, &data)
                 .map_err(|e| format!("Failed to write bugreport to {out_path}: {e}"))?;
@@ -2476,86 +2443,14 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
 
         Commands::Sync { directory, remote } => {
-            let local_dir = directory.as_deref().unwrap_or(".");
-            let local_path = Path::new(local_dir);
+            let local_path = Path::new(directory.as_deref().unwrap_or("."));
             if !local_path.is_dir() {
-                eprintln!("Error: '{}' is not a directory", local_path.display());
-                std::process::exit(1);
+                return Err(format!("'{}' is not a directory", local_path.display()).into());
             }
-
-            // Connect to adbd
-            let transport = TcpTransport::connect_timeout(
-                &direct_tcp_only_target(cli.serial.as_deref(), cli.d)?, Duration::from_secs(3))
-                .map_err(|e| format!("Cannot connect to adbd at {addr}: {e}"))?;
-            let (_info, mut transport) =
-                connect_and_handshake_with_tls_upgrade(transport, b"host::", default_auth())?;
-
             let remote_base = remote.trim_end_matches('/');
-
-            // Recursively walk local directory and push each file
-            fn walk_and_push(
-                transport: &mut dyn Transport,
-                dir: &Path,
-                base: &Path,
-                remote_base: &str,
-            ) -> Result<(), Box<dyn std::error::Error>> {
-                for entry in std::fs::read_dir(dir)? {
-                    let entry = entry?;
-                    let path = entry.path();
-                    if path.is_dir() {
-                        walk_and_push(transport, &path, base, remote_base)?;
-                    } else if path.is_file() {
-                        let relative = path
-                            .strip_prefix(base)
-                            .unwrap_or(&path);
-                        let relative_str = relative
-                            .to_str()
-                            .ok_or("Non-UTF-8 path")?;
-                        let remote_path = format!("{remote_base}/{relative_str}");
-                        let file_data = std::fs::read(&path)
-                            .map_err(|e| format!("Cannot read {}: {e}", path.display()))?;
-                        let (local_id, remote_id) = protocol::open_service(transport, "sync:", 1)?;
-
-                        let mut send_buf = Vec::new();
-                        build_sync_send_req(&remote_path, 0o644, &mut send_buf)
-                            .map_err(|e| format!("Build SEND req failed: {e}"))?;
-                        println!("[adb-rs] Syncing {} -> {} ({} bytes)",
-                            relative_str, remote_path, file_data.len());
-
-                        // SEND gets an ADB A_OKAY transport ACK, not a SYNC result.
-                        protocol::send_wrte(transport, local_id, remote_id, &send_buf)?;
-
-                        const MAX_CHUNK: usize = 64 * 1024;
-                        for chunk in file_data.chunks(MAX_CHUNK) {
-                            let mut data_buf = Vec::new();
-                            build_sync_data_chunk(chunk, &mut data_buf)
-                                .map_err(|e| format!("Build DATA chunk failed: {e}"))?;
-                            protocol::send_wrte(transport, local_id, remote_id, &data_buf)?;
-                        }
-
-                        let mut done_buf = Vec::new();
-                        build_sync_done(0xFFFF_FFFF, &mut done_buf)
-                            .map_err(|e| format!("Build DONE failed: {e}"))?;
-                        protocol::send_wrte(transport, local_id, remote_id, &done_buf)?;
-                        protocol::recv_sync_response(transport, local_id, remote_id)?;
-
-                        let clse_hdr = AdbMessageHeader::new(A_CLSE, local_id, remote_id, &[]);
-                        transport.send_message(&clse_hdr, &[])?;
-                        let _ = transport.recv_message();
-                    }
-                }
-                Ok(())
-            }
-
-            let local_canon = local_path.canonicalize()
-                .map_err(|e| format!("Cannot resolve path '{}': {e}", local_path.display()))?;
-            match walk_and_push(&mut transport, &local_canon, &local_canon, remote_base) {
-                Ok(()) => println!("[adb-rs] Sync complete: '{}' -> '{}'", local_path.display(), remote_base),
-                Err(e) => {
-                    eprintln!("[adb-rs] Sync error: {e}");
-                    std::process::exit(1);
-                }
-            }
+            let mut routed = open_routed_target(&cli, &server_addr)?;
+            file_sync::sync_tree_on(routed.transport(), local_path, remote_base)?;
+            println!("[adb-rs] Sync complete: '{}' -> '{}'", local_path.display(), remote_base);
         }
 
         Commands::WaitForDevice => {

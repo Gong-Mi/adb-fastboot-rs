@@ -14,6 +14,7 @@ use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::Duration;
 
+use super::binding;
 use crate::server::forward::{handle_forward, handle_reverse};
 use crate::server::models::{
     is_usable_state, DeviceOrigin, TransportRegistry, SERVER_VERSION,
@@ -103,6 +104,10 @@ pub(crate) fn dispatch_host_service(
     registry: &Arc<Mutex<TransportRegistry>>,
     running: &Arc<AtomicBool>,
 ) -> Result<(), String> {
+    if let Some(selection) = binding::select(cmd, registry) {
+        return binding::response(client, &selection);
+    }
+
     // ----- Helper closures -----
 
     eprintln!("[adb-debug] dispatch_host_service: cmd={:?}", cmd);
@@ -134,6 +139,17 @@ pub(crate) fn dispatch_host_service(
             .and_then(|_| sock.flush())
             .map_err(|e| format!("write failed: {e}"))
     };
+
+    if let Some(selector) = binding::feature_query(cmd) {
+        let features = selector.and_then(|selector| {
+            let registry = registry.lock().map_err(|error| format!("lock: {error}"))?;
+            binding::lookup(&registry, selector).map(binding::device_features)
+        });
+        return match features {
+            Ok(features) => ok_str(client, &features.join(",")),
+            Err(error) => fail(client, &error),
+        };
+    }
 
     // ----- Dispatch -----
 
@@ -290,126 +306,6 @@ pub(crate) fn dispatch_host_service(
             }
         }
 
-        // -- host:transport:<serial> ----------------------------------------
-        c if c.starts_with("host:transport:") => {
-            let serial = &c["host:transport:".len()..];
-            let exists = {
-                let reg = registry.lock().map_err(|e| format!("lock: {e}"))?;
-                reg.find_by_serial(serial)
-                    .map(|d| is_usable_state(d.state))
-                    .unwrap_or(false)
-            };
-            if exists {
-                ok_empty(client)
-            } else {
-                fail(client, &format!("device '{serial}' not found"))
-            }
-        }
-
-        // -- host:transport-any ---------------------------------------------
-        "host:transport-any" => {
-            let selection = {
-                let reg = registry.lock().map_err(|e| format!("lock: {e}"))?;
-                reg.find_unique_device().map(|_| ())
-            };
-            match selection {
-                Ok(()) => ok_empty(client),
-                Err(error) => fail(client, error),
-            }
-        }
-
-        // -- host:tport:serial:<serial> (AOSP v2, returns transport_id) -------
-        c if c.starts_with("host:tport:serial:") => {
-            let serial = &c["host:tport:serial:".len()..];
-            let device = {
-                let reg = registry.lock().map_err(|e| format!("lock: {e}"))?;
-                reg.find_by_serial(serial).cloned()
-            };
-            match device {
-                Some(dev) if is_usable_state(dev.state) => {
-                    let tid = dev.transport_id;
-                    ok_empty(client)?;
-                    let tid_bytes = tid.to_le_bytes();
-                    client
-                        .write_all(&tid_bytes)
-                        .and_then(|_| client.flush())
-                        .map_err(|e| format!("write transport_id failed: {e}"))
-                }
-                Some(_) => fail(client, &format!("device '{serial}' is offline")),
-                None => fail(client, &format!("device '{serial}' not found")),
-            }
-        }
-
-        // -- host:tport: / host:tport:any (AOSP v2 transport-any) --------------
-        "host:tport:" | "host:tport:any" => {
-            let selection = {
-                let reg = registry.lock().map_err(|e| format!("lock: {e}"))?;
-                reg.find_unique_device().map(|dev| dev.transport_id)
-            };
-            match selection {
-                Ok(tid) => {
-                    ok_empty(client)?;
-                    let tid_bytes = tid.to_le_bytes();
-                    client
-                        .write_all(&tid_bytes)
-                        .and_then(|_| client.flush())
-                        .map_err(|e| format!("write transport_id failed: {e}"))
-                }
-                Err(error) => fail(client, error),
-            }
-        }
-
-        // -- host:transport-id:<id> (select by transport_id) -------------------
-        c if c.starts_with("host:transport-id:") => {
-            let id_str = &c["host:transport-id:".len()..];
-            let tid: u64 = match id_str.parse() {
-                Ok(id) => id,
-                Err(_) => return fail(client, "invalid transport id"),
-            };
-            let exists = {
-                let reg = registry.lock().map_err(|e| format!("lock: {e}"))?;
-                reg.find_by_transport_id(tid)
-                    .map(|d| is_usable_state(d.state))
-                    .unwrap_or(false)
-            };
-            if exists {
-                ok_empty(client)
-            } else {
-                fail(client, &format!("transport id {tid} not found"))
-            }
-        }
-
-        // -- host-serial:<serial>:<service> (serial-qualified commands) --------
-        // Commands like host-serial:<serial>:features
-        c if c.starts_with("host-serial:") && c.contains(":features") => {
-            // Strip "host-serial:" prefix, split on first ':' to get serial + service
-            let rest = &c["host-serial:".len()..];
-            if let Some((serial, service)) = rest.split_once(':') {
-                if service == "features" {
-                    let features = {
-                        let reg = registry.lock().map_err(|e| format!("lock: {e}"))?;
-                        reg.find_by_serial(serial)
-                            .and_then(|d| d.transport_features.as_deref())
-                            .and_then(|banner| {
-                                // Parse CNXN banner for features=...
-                                banner.split(';')
-                                    .find_map(|part| part.strip_prefix("features="))
-                            })
-                            .map(|s| s.to_string())
-                    };
-                    if let Some(feat) = features {
-                        ok_str(client, &feat)
-                    } else {
-                        fail(client, &format!("device '{serial}' not found or no features"))
-                    }
-                } else {
-                    fail(client, &format!("unsupported host-serial service: {service}"))
-                }
-            } else {
-                fail(client, "invalid host-serial format")
-            }
-        }
-
         // -- host:connect <host>:<port> -------------------------------------
         c if c.starts_with("host:connect:") => {
             let target = &c["host:connect:".len()..];
@@ -440,106 +336,47 @@ pub(crate) fn dispatch_host_service(
                 eprintln!("[adb-debug] checking already: serial={:?}, devices={:?}", 
                     &serial,
                     reg.devices.iter().map(|d| &d.serial).collect::<Vec<_>>());
-                if reg.devices.iter().any(|d| d.serial == serial) {
+                if reg.find_by_serial(&serial).is_some_and(|device| is_usable_state(device.state)) {
                     eprintln!("[adb-debug] already connected: {}", &serial);
                     return ok_str(client, &format!("already connected to {serial}"));
                 }
             }
 
             let mut last_err = None;
-            let mut connected_ip = None;
-            let mut connected_transport = None;
             for addr in sock_addrs {
-                let ip_serial = addr.to_string();
-                match crate::server::transport::connect_to_remote(addr, registry) {
-                    Ok(t) => {
-                        connected_ip = Some(ip_serial);
-                        connected_transport = Some(t);
-                        break;
+                match crate::server::transport::connect_to_remote(addr, &serial, registry) {
+                    Ok((id, transport)) => {
+                        let registry = Arc::clone(registry);
+                        let running = Arc::clone(running);
+                        std::thread::spawn(move || {
+                            crate::server::transport::watch_tcp_registration(id, transport, registry, running);
+                        });
+                        return ok_str(client, &format!("connected to {serial}"));
                     }
-                    Err(e) => {
-                        last_err = Some(e);
-                    }
+                    Err(error) => last_err = Some(error),
                 }
             }
-
-            if let (Some(ip_serial), Some(t)) = (connected_ip, connected_transport) {
-                // Register AND return the original hostname serial
-                // This makes disconnect by hostname work
-                {
-                    let mut reg = registry.lock().map_err(|e| format!("lock: {e}"))?;
-                    if let Some(dev) = reg.devices.iter_mut().find(|d| d.serial == ip_serial) {
-                        dev.serial = serial.clone();
-                        eprintln!("[adb-debug] updated serial: {} -> {}", &ip_serial, &serial);
-                    }
-                }
-
-                let reg_for_watch = Arc::clone(registry);
-                let serial_for_watch = serial.clone();
-                std::thread::spawn(move || {
-                    let mut transport = t;
-                    loop {
-                        match transport.recv_message() {
-                            Ok((_hdr, _data)) => {}
-                            Err(_) => {
-                                eprintln!("[adb-server] Device {} connection error, marking offline", &serial_for_watch);
-                                if let Ok(mut reg) = reg_for_watch.lock() {
-                                    if let Some(dev) = reg.devices.iter_mut().find(|d| d.serial == serial_for_watch) {
-                                        dev.state = crate::server::models::DeviceState::Offline;
-                                    }
-                                }
-                                break;
-                            }
-                        }
-                    }
-                });
-
-                ok_str(client, &format!("connected to {serial}"))?;
-            } else {
-                let err_msg = last_err.unwrap_or_else(|| "cannot connect".to_string());
-                fail(client, &format!("cannot connect to {serial}: {err_msg}"))?;
-            }
-            Ok(())
+            let error = last_err.unwrap_or_else(|| "cannot connect".to_string());
+            fail(client, &format!("cannot connect to {serial}: {error}"))
         }
 
         // -- host:emulator:<port> -------------------------------------------
         c if c.starts_with("host:emulator:") => {
             let port_str = &c["host:emulator:".len()..];
             if let Ok(port) = port_str.parse::<u16>() {
-                let reg_for_emu = Arc::clone(registry);
+                let registry = Arc::clone(registry);
+                let running = Arc::clone(running);
                 std::thread::spawn(move || {
-                    let addr = std::net::SocketAddr::from(([127, 0, 0, 1], port));
-                    let console_port = port.saturating_sub(1);
-                    let serial = format!("emulator-{console_port}");
-                    if let Ok(t) = crate::server::transport::connect_to_remote(addr, &reg_for_emu) {
-                        if let Ok(mut reg) = reg_for_emu.lock() {
-                            let ip_serial = addr.to_string();
-                            if let Some(dev) = reg.devices.iter_mut().find(|d| d.serial == ip_serial) {
-                                dev.serial = serial.clone();
-                            }
-                        }
-                        let reg_for_watch = Arc::clone(&reg_for_emu);
-                        let serial_for_watch = serial.clone();
-                        std::thread::spawn(move || {
-                            let mut transport = t;
-                            loop {
-                                match transport.recv_message() {
-                                    Ok(_) => {}
-                                    Err(_) => {
-                                        if let Ok(mut reg) = reg_for_watch.lock() {
-                                            if let Some(dev) = reg.devices.iter_mut().find(|d| d.serial == serial_for_watch) {
-                                                dev.state = crate::server::models::DeviceState::Offline;
-                                            }
-                                        }
-                                        break;
-                                    }
-                                }
-                            }
-                        });
+                    let addr = SocketAddr::from(([127, 0, 0, 1], port));
+                    let serial = format!("emulator-{}", port.saturating_sub(1));
+                    if let Ok((id, transport)) = crate::server::transport::connect_to_remote(addr, &serial, &registry) {
+                        crate::server::transport::watch_tcp_registration(id, transport, registry, running);
                     }
                 });
+                ok_str(client, &format!("emulator port {port} registered"))
+            } else {
+                fail(client, "invalid emulator port")
             }
-            Ok(())
         }
 
         // -- host:disconnect / host:disconnect:<serial> --------------------
@@ -820,6 +657,7 @@ mod tests {
             model: None,
             device_name: None,
             transport_features: None,
+            tcp_requires_tls: false,
         });
         let running = Arc::new(AtomicBool::new(true));
         let server_registry = Arc::clone(&registry);
@@ -917,6 +755,7 @@ mod tests {
             model: None,
             device_name: None,
             transport_features: None,
+            tcp_requires_tls: false,
         }
     }
 
@@ -971,6 +810,7 @@ mod tests {
                 model: None,
                 device_name: None,
                 transport_features: None,
+                tcp_requires_tls: false,
             });
         }
         let (status, payload) = run_host_service("host:mdns:services", registry);

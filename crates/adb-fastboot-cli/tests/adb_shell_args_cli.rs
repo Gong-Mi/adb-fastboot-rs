@@ -338,9 +338,22 @@ fn shell_missing_explicit_serial_does_not_connect_default_adbd() {
     assert!(matches!(default_adbd.accept(), Err(e) if e.kind() == io::ErrorKind::WouldBlock),
             "CLI connected an unselected device at localhost:5555");
 
-    // These commands bypass the server and used to resolve an arbitrary USB
-    // serial to localhost:5555. Hold that port ourselves so no real device can
-    // be contacted, and check every direct-TCP-only family on the executable.
+    // Keep the default TCP endpoint as a witness that a selected-server
+    // rejection for each newly routed command cannot change the target.
+    fn rejecting_server(selector: String) -> (u16, thread::JoinHandle<()>) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let thread = thread::spawn(move || {
+            let mut selected = accept_with_deadline(&listener).unwrap();
+            assert_eq!(read_host_request(&mut selected).unwrap(), selector);
+            let error = b"fixture explicitly rejected target";
+            selected.write_all(format!("FAIL{:04x}", error.len()).as_bytes()).unwrap();
+            selected.write_all(error).unwrap();
+        });
+        (port, thread)
+    }
+
     let apk = std::env::temp_dir().join(format!("adb-target-test-{}.apk", std::process::id()));
     std::fs::write(&apk, b"fixture").unwrap();
     let path = apk.to_str().unwrap();
@@ -352,19 +365,30 @@ fn shell_missing_explicit_serial_does_not_connect_default_adbd() {
         vec!["uninstall", "org.example.missing"],
         vec!["logcat"],
         vec!["bugreport"],
-        vec!["sideload", path],
+        vec!["sync", apk.parent().unwrap().to_str().unwrap(), "/fixture"],
     ] {
-        let mut argv = vec!["-s".to_string(), serial.to_string()];
+        let (port, peer) = rejecting_server(format!("host:tport:serial:{serial}"));
+        let mut argv = vec!["-P".into(), port.to_string(), "-s".into(), serial.to_owned()];
         argv.extend(args.iter().map(|s| s.to_string()));
         let result = run_cli(&argv);
+        peer.join().unwrap();
         let error = String::from_utf8_lossy(&result.stderr);
-        assert!(!result.status.success() && error.contains(serial), "{args:?}: {error}");
+        assert!(!result.status.success() && error.contains("fixture explicitly rejected target"),
+                "{args:?}: {error}");
         assert!(matches!(default_adbd.accept(), Err(e) if e.kind() == io::ErrorKind::WouldBlock),
                 "{args:?} connected an unselected device");
     }
-    let result = run_cli(&["-d".into(), "logcat".into()]);
+    let (port, peer) = rejecting_server("host:tport:usb".to_owned());
+    let result = run_cli(&["-P".into(), port.to_string(), "-d".into(), "logcat".into()]);
+    peer.join().unwrap();
     assert!(!result.status.success());
-    assert!(String::from_utf8_lossy(&result.stderr).contains("refusing TCP fallback"));
+    assert!(String::from_utf8_lossy(&result.stderr).contains("fixture explicitly rejected target"));
+    assert!(matches!(default_adbd.accept(), Err(e) if e.kind() == io::ErrorKind::WouldBlock));
+
+    // Sideload is still deliberately direct-TCP-only.
+    let result = run_cli(&["-s".into(), serial.into(), "sideload".into(), path.into()]);
+    assert!(!result.status.success());
+    assert!(String::from_utf8_lossy(&result.stderr).contains(serial));
     assert!(matches!(default_adbd.accept(), Err(e) if e.kind() == io::ErrorKind::WouldBlock));
     std::fs::remove_file(apk).unwrap();
 }

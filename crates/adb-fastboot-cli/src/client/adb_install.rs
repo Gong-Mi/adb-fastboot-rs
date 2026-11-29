@@ -330,6 +330,10 @@ fn run_shell_command(
     command: &str,
 ) -> Result<String, Box<dyn std::error::Error>> {
     let destination = format!("shell,v2,raw:{command}");
+    if transport.is_server_forwarding() {
+        let output = super::install_routing::server_service(transport, &destination)?;
+        return Ok(String::from_utf8_lossy(&output).into_owned());
+    }
     let (local_id, _remote_id) = open_service(transport, &destination, 1)?;
     let mut output = Vec::new();
     loop {
@@ -429,6 +433,10 @@ fn run_exec_command(
     command: &str,
 ) -> Result<String, Box<dyn std::error::Error>> {
     let destination = format!("exec:{command}");
+    if transport.is_server_forwarding() {
+        let output = super::install_routing::server_service(transport, &destination)?;
+        return Ok(String::from_utf8_lossy(&output).into_owned());
+    }
     let (local_id, remote_id) = open_service(transport, &destination, 1)?;
     read_exec_output(transport, local_id, remote_id, Vec::new())
 }
@@ -441,6 +449,9 @@ fn run_install_command(
     cmd_transport: CommandTransport,
     args: &[String],
 ) -> Result<String, Box<dyn std::error::Error>> {
+    if transport.is_server_forwarding() {
+        return super::install_routing::server_command(transport, cmd_transport, args);
+    }
     let destination = cmd_transport.service_string(args);
     let (local_id, remote_id) = open_service(transport, &destination, 1)?;
     read_exec_output(transport, local_id, remote_id, Vec::new())
@@ -466,6 +477,17 @@ fn stream_file_to_install_command(
     }
     let mut file = fs::File::open(local_file)?;
     let destination = cmd_transport.service_string(args);
+    if transport.is_server_forwarding() {
+        transport.reconnect_for_service()?;
+        transport.send_host_request(&destination)?;
+        transport.read_status()?;
+        let copied = std::io::copy(&mut file, transport)?;
+        if copied != file_size {
+            return Err(format!("Input file changed while streaming: expected {file_size} bytes, sent {copied}").into());
+        }
+        let output = super::install_routing::read_raw_server(transport)?;
+        return Ok(String::from_utf8_lossy(&output).into_owned());
+    }
     let (local_id, remote_id) = open_service(transport, &destination, 1)?;
 
     let mut pending_output = Vec::new();
@@ -553,6 +575,13 @@ fn push_apk_to_path(
 ) -> Result<(), Box<dyn std::error::Error>> {
     let file_size = fs::metadata(local_apk)?.len();
     let mut file = fs::File::open(local_apk)?;
+    if transport.is_server_forwarding() {
+        super::file_sync::push_install_file(transport, local_apk, remote_path)?;
+        printer.set_max(file_size);
+        printer.update(file_size);
+        printer.finish();
+        return Ok(());
+    }
     let (local_id, remote_id) = open_service(transport, "sync:", 1)?;
 
     let mut send_buf = Vec::new();

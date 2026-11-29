@@ -637,6 +637,7 @@ fn update_registry_device(
             model: None,
             device_name: None,
             transport_features: None,
+            tcp_requires_tls: false,
         });
     }
 }

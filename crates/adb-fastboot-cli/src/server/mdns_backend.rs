@@ -144,6 +144,7 @@ fn refresh_device_for_serial(registry: &mut TransportRegistry, serial: &str) {
                 model: service.txt_records.get("model").cloned(),
                 device_name: service.txt_records.get("device").cloned(),
                 transport_features: None,
+                tcp_requires_tls: false,
             });
         }
     } else {
@@ -296,6 +297,7 @@ mod tests {
             model: None,
             device_name: None,
             transport_features: None,
+            tcp_requires_tls: false,
         });
         let record = info("_adb._tcp.local.", "adb-S1-_adb._tcp.local.", 5555, "S1", [10, 0, 0, 1]);
         apply_discovery_event(&mut registry, AdbMdnsUpdate::Create, record.clone());

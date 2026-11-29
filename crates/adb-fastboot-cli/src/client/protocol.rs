@@ -37,6 +37,20 @@ pub fn open_service(
     }
 }
 
+/// Open the next service on the already identified ADB server transport.
+pub(crate) fn open_server_service(
+    transport: &mut dyn Transport,
+    service: &str,
+) -> Result<(), Box<dyn std::error::Error>> {
+    if !transport.is_server_forwarding() {
+        return Err("expected an ADB server-forwarding transport".into());
+    }
+    transport.reconnect_for_service()?;
+    transport.send_host_request(service)?;
+    transport.read_status()?;
+    Ok(())
+}
+
 /// Send a WRTE frame and wait for OKAY ack
 pub fn send_wrte(
     transport: &mut dyn Transport,

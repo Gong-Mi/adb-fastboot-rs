@@ -650,6 +650,29 @@ fn install_multiple_incremental_sends_unsigned_then_serves_signed() {
     let _ = std::fs::remove_dir_all(apk.parent().unwrap());
 }
 
+
+fn server_request(socket: &mut TcpStream) -> String {
+    let mut prefix = [0u8; 4];
+    socket.read_exact(&mut prefix).unwrap();
+    let length = usize::from_str_radix(std::str::from_utf8(&prefix).unwrap(), 16).unwrap();
+    let mut payload = vec![0u8; length];
+    socket.read_exact(&mut payload).unwrap();
+    String::from_utf8(payload).unwrap()
+}
+
+fn server_feature_reply(socket: &mut TcpStream, payload: &[u8]) {
+    write!(socket, "OKAY{:04x}", payload.len()).unwrap();
+    socket.write_all(payload).unwrap();
+    socket.flush().unwrap();
+}
+
+fn accept_server(listener: &TcpListener) -> TcpStream {
+    let socket = accept_with_deadline(listener);
+    socket.set_read_timeout(Some(Duration::from_secs(20))).unwrap();
+    socket.set_write_timeout(Some(Duration::from_secs(5))).unwrap();
+    socket
+}
+
 fn accept_with_deadline(listener: &TcpListener) -> TcpStream {
     let deadline = Instant::now() + Duration::from_secs(25);
     loop {
@@ -991,5 +1014,170 @@ fn incremental_install_fork_server_serves_and_outlives_cli() {
         stderr.contains("All files should be loaded"),
         "stderr: {stderr}"
     );
+    let _ = std::fs::remove_dir_all(apk.parent().unwrap());
+}
+
+
+#[test]
+fn server_auto_incremental_reselects_id_and_uses_raw_forwarding() {
+    let apk = make_fixture("server-raw");
+    let apk_bytes = std::fs::read(&apk).unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let serial = "incremental-server-serial";
+    let transport_id = 0x0102_0304_0506_0708u64;
+    let mut child = Command::new(env!("CARGO_BIN_EXE_adb-rs"))
+        .arg("-P").arg(port.to_string())
+        .arg("-s").arg(serial)
+        .arg("install").arg(&apk)
+        .env_remove("ADB_INSTALL_DEFAULT_INCREMENTAL")
+        .stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped())
+        .spawn().unwrap();
+    let (cli_exited_tx, cli_exited_rx) = std::sync::mpsc::channel::<()>();
+
+    let fake = thread::spawn(move || {
+        let mut selected = accept_server(&listener);
+        assert_eq!(server_request(&mut selected), format!("host:tport:serial:{serial}"));
+        selected.write_all(b"OKAY").unwrap();
+        selected.write_all(&transport_id.to_ne_bytes()).unwrap();
+        selected.flush().unwrap();
+        let mut query = accept_server(&listener);
+        assert_eq!(server_request(&mut query), format!("host-transport-id:{transport_id}:features"));
+        server_feature_reply(&mut query, b"cmd,abb_exec,apex,shell_v2");
+        drop(query);
+
+        // The automatic-mode device probe consumes the selected service
+        // socket. The incremental session must reselect the same ID.
+        assert_eq!(server_request(&mut selected), "abb_exec:settings\0get\0global\0enable_adb_incremental_install_default");
+        selected.write_all(b"OKAY").unwrap();
+        selected.write_all(b"null\n").unwrap();
+        selected.shutdown(std::net::Shutdown::Write).unwrap();
+        let mut next = accept_server(&listener);
+        assert_eq!(server_request(&mut next), format!("host:transport-id:{transport_id}"));
+        next.write_all(b"OKAY").unwrap();
+        next.flush().unwrap();
+        selected = next;
+
+        let service = server_request(&mut selected);
+        assert!(service.starts_with("abb_exec:package\0install-incremental\0"), "{service:?}");
+        assert!(service.contains("base.apk:8192:0:"), "{service:?}");
+        selected.write_all(b"OKAY").unwrap();
+        selected.flush().unwrap();
+
+        // Raw service bytes prove the server path did not send ADB A_WRTE
+        // frames through the smart socket.
+        let mut okay = [0u8; 4];
+        selected.read_exact(&mut okay).unwrap();
+        assert_eq!(&okay, b"OKAY");
+        let mut text = b"Performing Streamed Install\nSuccess\n".to_vec();
+        text.extend_from_slice(&[b'.'; 240]);
+        selected.write_all(&text).unwrap();
+        selected.flush().unwrap();
+
+        cli_exited_rx.recv().unwrap();
+        selected.write_all(&encode_request(BLOCK_MISSING, 0, 0)).unwrap();
+        selected.flush().unwrap();
+        let mut stream = Vec::new();
+        let mut blocks = parse_blocks(&stream);
+        let deadline = Instant::now() + Duration::from_secs(15);
+        while !blocks.iter().any(|(file_id, ..)| *file_id == -1) {
+            assert!(Instant::now() < deadline, "no raw done marker: {blocks:?}");
+            let mut buffer = [0u8; 4096];
+            let count = selected.read(&mut buffer).unwrap();
+            assert_ne!(count, 0, "EOF before raw done marker");
+            stream.extend_from_slice(&buffer[..count]);
+            blocks = parse_blocks(&stream);
+        }
+        let mut reassembled = Vec::new();
+        let mut data_blocks = 0;
+        for (file_id, block_type, compression, block_idx, payload) in &blocks {
+            if *file_id == -1 || *block_type != 0 { continue; }
+            assert_eq!(*file_id, 0);
+            data_blocks += 1;
+            reassembled.extend_from_slice(&decode_payload(*compression, payload, apk_bytes.len(), *block_idx));
+        }
+        assert_eq!(data_blocks, 2);
+        assert_eq!(reassembled, apk_bytes);
+        selected.write_all(&encode_request(DESTROY, 0, 0)).unwrap();
+        selected.flush().unwrap();
+        let eof_deadline = Instant::now() + Duration::from_secs(15);
+        let mut trailing = [0u8; 64];
+        loop {
+            match selected.read(&mut trailing) {
+                Ok(0) => break,
+                Ok(_) => continue,
+                Err(error) if matches!(error.kind(), std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut) => {
+                    assert!(Instant::now() < eof_deadline, "no EOF after raw DESTROY");
+                }
+                Err(error) => panic!("raw server read: {error}"),
+            }
+        }
+    });
+
+    let status = wait_child(&mut child, 25);
+    assert_eq!(status.code(), Some(0));
+    cli_exited_tx.send(()).unwrap();
+    fake.join().unwrap();
+    let output = child.wait_with_output().unwrap();
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(stdout.contains("Performing Incremental Install"), "{stdout}");
+    assert!(stdout.contains("Install command complete"), "{stdout}");
+    assert!(stdout.contains("Success"), "{stdout}");
+    let _ = std::fs::remove_dir_all(apk.parent().unwrap());
+}
+
+
+#[test]
+fn server_auto_fallback_reuses_the_bound_transport_id() {
+    let apk = make_fixture("server-fallback");
+    std::fs::remove_file(apk.with_file_name("base.apk.idsig")).unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let serial = "fallback-server-serial";
+    let transport_id = 0x1112_1314_1516_1718u64;
+    let server_apk = apk.clone();
+    let fake = thread::spawn(move || {
+        let mut selected = accept_server(&listener);
+        assert_eq!(server_request(&mut selected), format!("host:tport:serial:{serial}"));
+        selected.write_all(b"OKAY").unwrap();
+        selected.write_all(&transport_id.to_ne_bytes()).unwrap();
+        selected.flush().unwrap();
+        let mut query = accept_server(&listener);
+        assert_eq!(server_request(&mut query), format!("host-transport-id:{transport_id}:features"));
+        server_feature_reply(&mut query, b"cmd,abb_exec,apex,shell_v2");
+        drop(query);
+
+        assert_eq!(server_request(&mut selected), "abb_exec:settings\0get\0global\0enable_adb_incremental_install_default");
+        selected.write_all(b"OKAY").unwrap();
+        selected.write_all(b"null\n").unwrap();
+        selected.shutdown(std::net::Shutdown::Write).unwrap();
+
+        // The unsigned input cannot enter incremental mode. The regular
+        // streamed fallback must retain the original transport ID.
+        let mut fallback = accept_server(&listener);
+        assert_eq!(server_request(&mut fallback), format!("host:transport-id:{transport_id}"));
+        fallback.write_all(b"OKAY").unwrap();
+        fallback.flush().unwrap();
+        let service = server_request(&mut fallback);
+        assert!(service.starts_with("abb_exec:package\0install\0-r\0-S\08192"), "{service:?}");
+        fallback.write_all(b"OKAY").unwrap();
+        fallback.flush().unwrap();
+        let expected = std::fs::read(&server_apk).unwrap();
+        let mut received = vec![0u8; expected.len()];
+        fallback.read_exact(&mut received).unwrap();
+        assert_eq!(received, expected);
+        fallback.write_all(b"Success\n").unwrap();
+        fallback.shutdown(std::net::Shutdown::Write).unwrap();
+    });
+    let output = Command::new(env!("CARGO_BIN_EXE_adb-rs"))
+        .arg("-P").arg(port.to_string()).arg("-s").arg(serial)
+        .arg("install").arg(&apk)
+        .env_remove("ADB_INSTALL_DEFAULT_INCREMENTAL")
+        .stdin(Stdio::null()).output().unwrap();
+    fake.join().unwrap();
+    assert_eq!(output.status.code(), Some(0), "stdout={} stderr={}", String::from_utf8_lossy(&output.stdout), String::from_utf8_lossy(&output.stderr));
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(!stdout.contains("Performing Incremental Install"), "{stdout}");
+    assert!(stdout.contains("Streamed install succeeded"), "{stdout}");
     let _ = std::fs::remove_dir_all(apk.parent().unwrap());
 }

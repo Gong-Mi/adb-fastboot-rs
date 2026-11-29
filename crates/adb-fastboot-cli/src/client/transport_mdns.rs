@@ -299,7 +299,7 @@ fn connect_mdns_tls_device(
     }
 
     let banner = String::from_utf8_lossy(&payload).to_string();
-    let dev_info = DeviceInfo { banner };
+    let dev_info = DeviceInfo { banner, uses_tls: true };
 
     Ok((dev_info, transport))
 }

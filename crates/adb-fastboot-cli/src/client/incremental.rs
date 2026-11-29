@@ -145,6 +145,15 @@ fn start_inc_server(
         .map(|value| value != "0")
         .unwrap_or(false);
     let raw_fd = if force_transport_serve { None } else { transport.as_raw_fd() };
+    if transport.is_server_forwarding() {
+        // A smart-socket service is already a raw byte channel, exactly what
+        // the AOSP inc-server consumes. No A_WRTE pump is needed.
+        let Some(connection_fd) = raw_fd else {
+            return Err("incremental install: selected server socket has no raw fd".to_string());
+        };
+        return start_inc_server_and_stream_signed_files(executor, connection_fd, database)
+            .map(|server| IncServerProcesses { pump: None, server });
+    }
     let Some(transport_fd) = raw_fd else {
         // No handable raw socket (a userspace TLS session): the transport
         // cannot cross exec, so the serving process fork-continues instead.
@@ -493,6 +502,14 @@ pub fn connect_incremental(
     passthrough_args: &[String],
 ) -> Result<(u32, u32), Box<dyn std::error::Error>> {
     let service = incremental_service_string(database, passthrough_args);
+    if transport.is_server_forwarding() {
+        // After a smart-socket service OKAY this is a raw byte stream. ADB
+        // A_OPEN/A_WRTE framing belongs only to a direct adbd connection.
+        transport.reconnect_for_service()?;
+        transport.send_host_request(&service)?;
+        transport.read_status()?;
+        return Ok((0, 0));
+    }
     super::protocol::open_service(transport, &service, 1)
 }
 
@@ -521,6 +538,11 @@ pub fn send_unsigned_files(
             let length = file.read(&mut chunk)?;
             if length == 0 {
                 break;
+            }
+            if transport.is_server_forwarding() {
+                std::io::Write::write_all(transport, &chunk[..length])?;
+                std::io::Write::flush(transport)?;
+                continue;
             }
             let mut pending = Vec::new();
             super::adb_install::write_exec_payload(

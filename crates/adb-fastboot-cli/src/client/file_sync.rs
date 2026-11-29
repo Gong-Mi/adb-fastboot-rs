@@ -441,6 +441,30 @@ fn push_dir_at(
     push_files_direct(&mut transport, local_id, remote_id, &files, sync)
 }
 
+/// Transfer the selected local tree on the bound device's SYNC v1 service.
+/// An explicitly selected server is never replaced with another target.
+pub(crate) fn sync_tree_on(
+    transport: &mut dyn Transport,
+    local_dir: &Path,
+    remote_dir: &str,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let root = local_dir.canonicalize()?;
+    let local_dir = root.to_str().ok_or("non-UTF-8 local directory")?;
+    let files = collect_local_file_list(local_dir, remote_dir, true)?;
+    if files.is_empty() {
+        return Ok(());
+    }
+    if transport.is_server_forwarding() {
+        protocol::open_server_service(transport, "sync:")?;
+        push_files_server(transport, &files, false)?;
+        finish_server_sync(transport)?;
+    } else {
+        let (local_id, remote_id) = protocol::open_service(transport, "sync:", 1)?;
+        push_files_direct(transport, local_id, remote_id, &files, false)?;
+    }
+    Ok(())
+}
+
 /// Recursively pull a remote directory to a local path.
 ///
 /// Lists `remote_dir` recursively and pulls every regular file to the
@@ -520,6 +544,14 @@ struct FilePair {
 /// Replaces the `local_dir` prefix with `remote_dir` to construct the
 /// remote path for each file.
 fn build_local_file_list(local_dir: &str, remote_dir: &str) -> Result<Vec<FilePair>, Box<dyn std::error::Error>> {
+    collect_local_file_list(local_dir, remote_dir, false)
+}
+
+fn collect_local_file_list(
+    local_dir: &str,
+    remote_dir: &str,
+    include_hidden: bool,
+) -> Result<Vec<FilePair>, Box<dyn std::error::Error>> {
     let local_dir = if local_dir.ends_with('/') {
         local_dir.to_string()
     } else {
@@ -532,7 +564,7 @@ fn build_local_file_list(local_dir: &str, remote_dir: &str) -> Result<Vec<FilePa
     };
 
     let mut files = Vec::new();
-    build_local_file_list_recursive(&local_dir, &remote_dir, &local_dir, &mut files)?;
+    build_local_file_list_recursive(&local_dir, &remote_dir, &local_dir, &mut files, include_hidden)?;
     Ok(files)
 }
 
@@ -541,6 +573,7 @@ fn build_local_file_list_recursive(
     remote_dir: &str,
     current_local_dir: &str,
     files: &mut Vec<FilePair>,
+    include_hidden: bool,
 ) -> Result<(), Box<dyn std::error::Error>> {
     for entry in fs::read_dir(current_local_dir)
         .map_err(|e| format!("Cannot read directory '{current_local_dir}': {e}"))?
@@ -548,10 +581,10 @@ fn build_local_file_list_recursive(
         let entry = entry.map_err(|e| format!("Read dir entry error: {e}"))?;
         let path = entry.path();
 
-        // Skip hidden files and . / ..
+        // Standalone `sync` has historically included dotfiles.
         let file_name = entry.file_name();
         let name_str = file_name.to_string_lossy();
-        if name_str.starts_with('.') {
+        if !include_hidden && name_str.starts_with('.') {
             continue;
         }
 
@@ -576,6 +609,7 @@ fn build_local_file_list_recursive(
                 remote_dir,
                 &format!("{}/", local_path_str),
                 files,
+                include_hidden,
             )?;
         } else if metadata.is_file() {
             files.push(FilePair {
@@ -1351,6 +1385,39 @@ fn push_file_server(
 
     println!("[adb-rs] Push complete: '{}' -> '{}'", local, remote);
     Ok(())
+}
+
+/// Push an APK to the install staging path over the selected server transport.
+/// The caller owns target selection; this helper never falls back to a direct
+/// device or another serial. A smart socket carries one raw sync service.
+pub(crate) fn push_install_file(
+    transport: &mut dyn Transport,
+    local: &Path,
+    remote: &str,
+) -> Result<(), Box<dyn std::error::Error>> {
+    if !transport.is_server_forwarding() {
+        return Err("install server push requires a server-forwarding transport".into());
+    }
+    transport.reconnect_for_service()?;
+    transport.send_host_request("sync:")?;
+    transport.read_status()?;
+    let local = local.to_str().ok_or("install path is not valid UTF-8")?;
+    push_file_server(transport, local, remote, false)?;
+    finish_server_sync(transport)
+}
+
+/// On successful SYNC, AOSP's SyncConnection sends QUIT and waits for peer
+/// shutdown. Do not start the next command while the USB owner is still busy.
+fn finish_server_sync(transport: &mut dyn Transport) -> Result<(), Box<dyn std::error::Error>> {
+    write_raw_sync(transport, b"QUIT\0\0\0\0")?;
+    let socket = transport.inner_tcp_mut().ok_or("missing SYNC server socket")?;
+    socket.set_read_timeout(Some(Duration::from_secs(5)))?;
+    let mut trailing = [0u8];
+    match socket.read(&mut trailing) {
+        Ok(0) => Ok(()),
+        Ok(_) => Err("unexpected payload after SYNC QUIT".into()),
+        Err(err) => Err(format!("waiting for SYNC QUIT shutdown: {err}").into()),
+    }
 }
 
 fn pull_selected_server(

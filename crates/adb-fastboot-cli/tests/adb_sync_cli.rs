@@ -112,19 +112,19 @@ fn exec_success(peer: &mut FakeAdbd, service: &str) {
 
 fn sync_send(
     peer: &mut FakeAdbd,
-    expected: &mut BTreeMap<String, Vec<u8>>,
-    install: bool,
+    local_id: u32,
+    expected: &mut BTreeMap<String, (Vec<u8>, u32, u32)>,
     outcome: Outcome,
+    close_after: bool,
 ) {
-    let local_id = open(peer, "sync:");
     let payload = receive(peer, A_WRTE, local_id);
     let header = SyncMessageHeader::decode(&payload).unwrap();
     assert_eq!(header.id, SYNC_SEND);
     assert_eq!(header.length as usize, payload.len() - 8);
     let destination = std::str::from_utf8(&payload[8..]).unwrap();
     let (path, mode) = destination.rsplit_once(',').unwrap();
-    assert_eq!(mode.parse::<u32>().unwrap(), if install { 0x81a4 } else { 0o644 });
-    let bytes = expected.remove(path).expect("unexpected or repeated remote SEND path");
+    let (bytes, expected_mode, expected_mtime) = expected.remove(path).expect("unexpected or repeated remote SEND path");
+    assert_eq!(mode.parse::<u32>().unwrap(), expected_mode);
     // This is only a WRTE transport acknowledgement, not a SYNC result.
     send(peer, A_OKAY, local_id, &[]);
     peer.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
@@ -144,7 +144,7 @@ fn sync_send(
             }
             SYNC_DONE => {
                 assert_eq!(payload.len(), 8);
-                assert_eq!(header.length, if install { 0 } else { u32::MAX });
+                assert_eq!(header.length, expected_mtime);
                 assert_eq!(received, bytes, "DONE before complete DATA");
                 send(peer, A_OKAY, local_id, &[]);
                 break;
@@ -166,8 +166,10 @@ fn sync_send(
     send(peer, A_WRTE, local_id, &[header.as_slice(), message].concat());
     assert!(receive(peer, A_OKAY, local_id).is_empty());
     if matches!(outcome, Outcome::Okay) {
-        assert!(receive(peer, A_CLSE, local_id).is_empty());
-        send(peer, A_CLSE, local_id, &[]);
+        if close_after {
+            assert!(receive(peer, A_CLSE, local_id).is_empty());
+            send(peer, A_CLSE, local_id, &[]);
+        }
     } else {
         // FAIL must stop the command: no subsequent SEND, install, or commit.
         assert!(matches!(peer.recv_message(), Err(error) if error.kind() == std::io::ErrorKind::UnexpectedEof));
@@ -219,13 +221,29 @@ fn run_cli(install: bool, outcome: Outcome) {
     let apk = source.join("base.apk");
     let bytes: Vec<u8> = (0..SYNC_DATA_MAX * 2 + 17).map(|index| (index % 251) as u8).collect();
     fs::write(&apk, &bytes).unwrap();
+    let apk_meta = fs::symlink_metadata(&apk).unwrap();
+    let apk_mode = if install {
+        0x81a4
+    } else {
+        std::os::unix::fs::MetadataExt::mode(&apk_meta)
+    };
+    let apk_mtime = if install {
+        0
+    } else {
+        std::os::unix::fs::MetadataExt::mtime(&apk_meta) as u32
+    };
     let mut expected = BTreeMap::from([(
-        if install { "/data/local/tmp/base.apk" } else { "/remote/base.apk" }.to_string(), bytes
+        if install { "/data/local/tmp/base.apk" } else { "/remote/base.apk" }.to_string(),
+        (bytes, apk_mode, apk_mtime),
     )]);
     if !install && matches!(outcome, Outcome::Okay) {
         fs::create_dir_all(source.join("nested")).unwrap();
-        fs::write(source.join("nested/empty"), b"").unwrap();
-        expected.insert("/remote/nested/empty".into(), Vec::new());
+        let nested = source.join("nested/empty");
+        fs::write(&nested, b"").unwrap();
+        let nested_meta = fs::symlink_metadata(&nested).unwrap();
+        let nested_mode = std::os::unix::fs::MetadataExt::mode(&nested_meta);
+        let nested_mtime = std::os::unix::fs::MetadataExt::mtime(&nested_meta) as u32;
+        expected.insert("/remote/nested/empty".into(), (Vec::new(), nested_mode, nested_mtime));
     }
     let expected_count = expected.len();
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
@@ -252,8 +270,9 @@ fn run_cli(install: bool, outcome: Outcome) {
         let banner = b"device::ro.product.name=strict-peer;features=cmd";
         let reply = AdbMessageHeader::new(A_CNXN, 0x0100_0001, 1024 * 1024, banner);
         peer.send_message(&reply, banner).unwrap();
-        for _ in 0..expected_count {
-            sync_send(&mut peer, &mut expected, install, outcome);
+        let local_id = open(&mut peer, "sync:");
+        for idx in 0..expected_count {
+            sync_send(&mut peer, local_id, &mut expected, outcome, idx + 1 == expected_count);
         }
         assert!(expected.is_empty());
         if install && matches!(outcome, Outcome::Okay) {

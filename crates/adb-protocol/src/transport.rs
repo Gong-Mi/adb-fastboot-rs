@@ -33,6 +33,11 @@ pub enum TransportError {
 
 /// Send, Recv, and I/O abstraction for ADB protocol transport
 pub trait Transport: Read + Write + Send {
+    /// Enable the nonblocking relay only for an exclusive URB owner.
+    fn enable_urb_dispatch(&mut self) -> std::io::Result<()> {
+        Err(std::io::Error::new(std::io::ErrorKind::Unsupported, "USB URB dispatcher capability unavailable"))
+    }
+
     /// Flush one ADB message. Transports that need message-level framing
     /// metadata (for example USB ZLP handling) can override this hook.
     fn flush_payload(&mut self, _payload_len: usize) -> Result<(), TransportError> {
@@ -93,6 +98,35 @@ pub trait Transport: Read + Write + Send {
     #[cfg(unix)]
     fn as_raw_fd(&self) -> Option<std::os::unix::io::RawFd> {
         None
+    }
+
+    /// A selected ADB smart socket relays raw service bytes after its service
+    /// OKAY. It is not an ADB packet transport despite sharing `Transport`'s
+    /// byte I/O interface.
+    fn is_server_forwarding(&self) -> bool {
+        false
+    }
+
+    /// Send one smart-socket request. Packet-only transports reject this
+    /// rather than silently writing host framing onto an ADB connection.
+    fn send_host_request(&mut self, request: &str) -> Result<(), TransportError> {
+        Err(TransportError::Protocol(format!(
+            "transport does not support smart-socket request {request:?}"
+        )))
+    }
+
+    /// Read the OKAY/FAIL response to a smart-socket request.
+    fn read_status(&mut self) -> Result<(), TransportError> {
+        Err(TransportError::Protocol(
+            "transport does not support smart-socket status".to_owned(),
+        ))
+    }
+
+    /// A server forwarding socket is consumed by one service. Its owner can
+    /// install a replacement selected socket here; packet transports do not
+    /// need replacement between A_OPEN streams.
+    fn reconnect_for_service(&mut self) -> Result<(), TransportError> {
+        Ok(())
     }
 }
 
@@ -205,6 +239,10 @@ impl Transport for TcpTransport {
 }
 
 impl Transport for Box<dyn Transport + '_> {
+    fn enable_urb_dispatch(&mut self) -> std::io::Result<()> {
+        (**self).enable_urb_dispatch()
+    }
+
     fn send_message(&mut self, header: &AdbMessageHeader, payload: &[u8]) -> Result<(), TransportError> {
         (**self).send_message(header, payload)
     }
@@ -221,6 +259,18 @@ impl Transport for Box<dyn Transport + '_> {
     fn as_raw_fd(&self) -> Option<std::os::unix::io::RawFd> {
         (**self).as_raw_fd()
     }
+    fn is_server_forwarding(&self) -> bool {
+        (**self).is_server_forwarding()
+    }
+    fn send_host_request(&mut self, request: &str) -> Result<(), TransportError> {
+        (**self).send_host_request(request)
+    }
+    fn read_status(&mut self) -> Result<(), TransportError> {
+        (**self).read_status()
+    }
+    fn reconnect_for_service(&mut self) -> Result<(), TransportError> {
+        (**self).reconnect_for_service()
+    }
 }
 
 impl TcpTransport {
@@ -231,6 +281,7 @@ impl TcpTransport {
 }
 
 /// ADB Host Server (port 5037) Transport implementation using 4-byte hex length prefix protocol
+#[derive(Debug)]
 pub struct AdbServerTransport {
     stream: TcpStream,
 }
@@ -284,6 +335,12 @@ impl AdbServerTransport {
     /// Extract inner TcpStream
     pub fn into_inner(self) -> TcpStream {
         self.stream
+    }
+
+    /// Borrow the byte-oriented socket for an fd-level service handoff.
+    /// This is not an ADB packet transport after a smart-socket service OKAY.
+    pub fn inner_stream(&self) -> &TcpStream {
+        &self.stream
     }
 
     /// Send a request string prefixed by 4-byte hex ASCII length (e.g. "000ehost:devices-l")
@@ -393,6 +450,10 @@ impl Write for AdbServerTransport {
 }
 
 impl Transport for AdbServerTransport {
+    fn inner_tcp_mut(&mut self) -> Option<&mut TcpStream> {
+        Some(&mut self.stream)
+    }
+
     fn try_clone_box(&self) -> Option<Box<dyn Transport>> {
         // A dup'd TcpStream shares the same connection. Callers that write
         // (e.g. ShellV2 stdin) must not read from the clone: one reader per
@@ -464,7 +525,13 @@ impl Write for AdbTlsTransport {
 }
 
 #[cfg(feature = "tls")]
-impl Transport for AdbTlsTransport {}
+impl Transport for AdbTlsTransport {
+    // Forward socket controls only. TLS is not cloneable and must not expose
+    // a raw fd for a plaintext handover.
+    fn inner_tcp_mut(&mut self) -> Option<&mut TcpStream> {
+        self.stream.sock.inner_tcp_mut()
+    }
+}
 
 // ---------------------------------------------------------------------------
 // SharedTransport — Arc<Mutex<Box<dyn Transport>>> wrapper

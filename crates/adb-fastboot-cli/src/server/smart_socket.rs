@@ -19,9 +19,9 @@ use std::net::TcpStream;
 use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Mutex};
 
-use adb_protocol::{AdbMessageHeader, SharedTransport, Transport, A_CLSE, A_OKAY, A_WRTE};
-
-use crate::server::models::TransportRegistry;
+use adb_protocol::{AdbMessageHeader, Transport, A_CLSE, A_OKAY, A_WRTE};
+use super::binding::{self, Binding};
+use crate::server::models::{DeviceOrigin, TransportRegistry};
 use crate::server::services::device_service_to_socket;
 
 // ---------------------------------------------------------------------------
@@ -393,158 +393,122 @@ pub(crate) fn run_smart_socket_loop(
     registry: &Arc<Mutex<TransportRegistry>>,
     running: &Arc<AtomicBool>,
 ) -> Result<(), String> {
-    let mut smart = SmartSocket::new(client.try_clone().map_err(|e| format!("clone: {e}"))?);
-
-    loop {
-        let cmd = match smart.read_command()? {
-            Some(cmd) => cmd,
-            None => return Ok(()), // clean disconnect
-        };
-
-        let is_host_cmd = cmd.starts_with("host:") || cmd.starts_with("host-");
-        let is_transport_cmd = is_host_cmd && (cmd.starts_with("host:transport:")
-            || cmd == "host:transport-any"
-            || cmd.starts_with("host:tport:")
-            || cmd.starts_with("host:transport-id:"));
-
-        // Only dispatch host:* commands to the host service handler.
-        // Non-host commands (e.g. shell,v2,raw:...) will be handled
-        // after a transport is selected in bridge mode.
-        if is_host_cmd {
-            eprintln!("[adb-debug-ss] dispatching host cmd: {:?}, is_transport={}", &cmd, is_transport_cmd);
+    let mut smart = SmartSocket::new(client);
+    while let Some(cmd) = smart.read_command()? {
+        if let Some(selected) = binding::select(&cmd, registry) {
+            binding::response(&mut smart.stream, &selected)?;
+            // A protocol FAIL must never lead to a second lookup / A_OPEN.
+            return match selected {
+                Ok(binding) => serve_selected(smart, binding, registry, running),
+                Err(_) => Ok(()),
+            };
+        }
+        if cmd.starts_with("host:") || cmd.starts_with("host-") {
             crate::server::handler::dispatch_host_service(
-                &mut smart.stream,
-                &cmd,
-                registry,
-                running,
+                &mut smart.stream, &cmd, registry, running,
             )?;
-
-            if is_transport_cmd {
-                // Transport selected — enter bridge mode.
-                let serial = extract_serial_from_transport_cmd(&cmd, registry)?;
-                return bridge_to_device_with_smart(client, &serial, registry);
-            }
-
-            // AOSP one-shot host services terminate their local socket after the
-            // reply: the client calls ReadOrderlyShutdown() and blocks until EOF.
-            // Keeping the connection open made the C client hang on
-            // `host:version` (and then time out with no output).
+            // AOSP one-shot host queries expect an orderly EOF after a reply.
             let keep_open = cmd.starts_with("host:track-devices") || cmd.contains("wait-for-");
             if !keep_open {
                 let _ = smart.stream.shutdown(std::net::Shutdown::Write);
                 return Ok(());
             }
         } else {
-            // Non-host command (e.g. shell,v2,raw:...) with no transport selected
-            smart.send_fail(&format!("device service requires transport selection first: {cmd}"))?;
-            return Ok(());
+            return smart.send_fail(&format!("device service requires transport selection first: {cmd}"));
         }
-    } // end loop
-}
-
-/// Extract the device serial from a transport-selection command.
-fn extract_serial_from_transport_cmd(
-    cmd: &str,
-    registry: &Arc<Mutex<TransportRegistry>>,
-) -> Result<String, String> {
-    if cmd.starts_with("host:transport:") {
-        Ok(cmd["host:transport:".len()..].to_string())
-    } else if cmd == "host:transport-any" {
-        let reg = registry.lock().map_err(|e| format!("lock: {e}"))?;
-        reg.find_unique_device()
-            .map(|d| d.serial.clone())
-            .map_err(str::to_string)
-    } else if cmd.starts_with("host:tport:serial:") {
-        Ok(cmd["host:tport:serial:".len()..].to_string())
-    } else if cmd.starts_with("host:tport:") {
-        // host:tport:any or host:tport:
-        let reg = registry.lock().map_err(|e| format!("lock: {e}"))?;
-        reg.find_unique_device()
-            .map(|d| d.serial.clone())
-            .map_err(str::to_string)
-    } else if cmd.starts_with("host:transport-id:") {
-        let id_str = &cmd["host:transport-id:".len()..];
-        let tid: u64 = id_str.parse().map_err(|_| format!("invalid transport id: {id_str}"))?;
-        let reg = registry.lock().map_err(|e| format!("lock: {e}"))?;
-        reg.find_by_transport_id(tid)
-            .map(|d| d.serial.clone())
-            .ok_or_else(|| format!("transport id {tid} not found"))
-    } else {
-        Err(format!("unrecognised transport command: {cmd}"))
     }
+    Ok(())
 }
 
-/// Bridge the client stream to a device after transport selection.
-///
-/// This reads hex-length-prefixed device-service commands from the client
-/// and bridges them to the device via `connect_to_remote` + `bridge_smart_remote`.
-fn bridge_to_device_with_smart(
-    client: TcpStream,
-    serial: &str,
+fn validate_binding(
+    binding: &Binding,
     registry: &Arc<Mutex<TransportRegistry>>,
 ) -> Result<(), String> {
-    let (origin, _is_tcp) = {
-        let reg = registry.lock().map_err(|e| format!("lock: {e}"))?;
-        let origin = reg.find_by_serial(serial).map(|d| d.origin);
-        let is_tcp = matches!(origin, Some(crate::server::models::DeviceOrigin::Tcp { .. }));
-        (origin, is_tcp)
-    };
+    let registry = registry.lock().map_err(|error| format!("lock: {error}"))?;
+    binding.validate(&registry)
+}
 
-    let origin = origin.ok_or_else(|| format!("device '{serial}' not found"))?;
-
-    // Get or establish transport
-    let mut transport = if matches!(origin, crate::server::models::DeviceOrigin::Tcp { .. }) {
-        // TCP: open raw transport and authenticate inline
-        let t = crate::server::transport::open_transport_by_origin(&origin, serial)?;
-        crate::server::bridge::tcp_auth_handshake(t, serial)?
-    } else {
-        // USB: use authenticated transport from registry
-        #[cfg(feature = "usb")]
-        {
-            let mut reg = registry.lock().map_err(|e| format!("lock: {e}"))?;
-            let transport_arc = reg.ensure_usb_auth(serial)?;
-            drop(reg);
-            Box::new(SharedTransport::new(transport_arc)) as Box<dyn Transport>
+fn serve_selected(
+    mut smart: SmartSocket,
+    binding: Binding,
+    registry: &Arc<Mutex<TransportRegistry>>,
+    running: &AtomicBool,
+) -> Result<(), String> {
+    let device = &binding.device;
+    while let Some(cmd) = smart.read_command()? {
+        if let Err(error) = validate_binding(&binding, registry) {
+            return smart.send_fail(&error);
         }
-        #[cfg(not(feature = "usb"))]
-        {
-            return Err("USB transport not supported (compile with --features usb)".to_string());
+        if cmd == "host:get-serialno" {
+            smart.send_okay_with_data(device.serial.as_bytes())?;
+            continue;
         }
-    };
-
-    // Now read device-service commands and bridge each one
-    let mut smart = SmartSocket::new(client.try_clone().map_err(|e| format!("clone: {e}"))?);
-
-    loop {
-        let cmd = match smart.read_command()? {
-            Some(cmd) => cmd,
-            None => return Ok(()),
-        };
-
-        // Handle host: services that may appear after transport select
-        if cmd.starts_with("host:") {
-            // Re-dispatch (but we don't have running flag here, so handle common ones)
-            if cmd.starts_with("host:get-serialno") {
-                smart.send_okay_with_data(serial.as_bytes())?;
-                continue;
-            }
-            // Unknown host service — fail
+        if cmd == "host:features" {
+            return smart.send_okay_with_data(binding::device_features(device).join(",").as_bytes());
+        }
+        if cmd.starts_with("host:") || cmd.starts_with("host-") {
             smart.send_fail(&format!("unknown host service: {cmd}"))?;
             continue;
         }
-
-        // --- Device service: connect and bridge ---
-        let remote = connect_to_remote(&mut transport, &cmd)?;
-
-        // Send OKAY to client
-        smart.send_okay()?;
-
-        // Bridge bidirectionally
-        bridge_smart_remote(client, remote)?;
-
-        // After bridge returns, we're done with this connection
-        return Ok(());
+        // Read the device command before dialing. A selector or feature query
+        // alone must never establish a second TCP/USB service connection.
+        return match device.origin {
+            DeviceOrigin::Tcp { .. } => {
+                let opened = super::transport::open_transport_by_origin(&device.origin, &device.serial)
+                    .and_then(|transport| super::bridge::authenticated_tcp(transport, device.tcp_requires_tls))
+                    .and_then(|(info, transport)| {
+                        validate_binding(&binding, registry)?;
+                        if !binding::features_match(device, &info.banner) {
+                            return Err(format!("transport id {} features changed on service connection", device.transport_id));
+                        }
+                        super::duplex::RemoteSocket::open(transport, &cmd)
+                    });
+                let remote = match opened {
+                    Ok(remote) => remote,
+                    Err(error) => return smart.send_fail(&error),
+                };
+                if let Err(error) = validate_binding(&binding, registry) {
+                    return smart.send_fail(&error);
+                }
+                smart.send_okay()?;
+                remote.bridge(smart.stream, running)
+            }
+            DeviceOrigin::Usb => bridge_usb(smart, &binding, registry, &cmd, running),
+        };
     }
+    Ok(())
+}
+
+fn bridge_usb(
+    mut smart: SmartSocket,
+    _binding: &Binding,
+    _registry: &Arc<Mutex<TransportRegistry>>,
+    _service: &str,
+    _running: &AtomicBool,
+) -> Result<(), String> {
+    #[cfg(feature = "usb")]
+    {
+        let (lease, transport) = match super::usb_relay::checkout(_binding, _registry) {
+            Ok(owner) => owner,
+            Err(error) => return smart.send_fail(&error),
+        };
+        let remote = match super::duplex::RemoteSocket::open(transport, _service) {
+            Ok(remote) => remote,
+            Err(error) => {
+                drop(lease);
+                return smart.send_fail(&error);
+            }
+        };
+        if let Err(error) = validate_binding(_binding, _registry) {
+            drop(remote);
+            drop(lease);
+            return smart.send_fail(&error);
+        }
+        smart.send_okay()?;
+        remote.bridge_with_cleanup(smart.stream, _running, || drop(lease))
+    }
+    #[cfg(not(feature = "usb"))]
+    smart.send_fail("USB transport not supported (compile with --features usb)")
 }
 
 // ---------------------------------------------------------------------------
@@ -614,7 +578,7 @@ mod tests {
     }
 
     #[test]
-    fn test_extract_serial_transport_cmd() {
+    fn test_select_transport_binds_id_and_serial_together() {
         let registry = Arc::new(Mutex::new(TransportRegistry::new()));
         {
             let mut reg = registry.lock().unwrap();
@@ -629,19 +593,17 @@ mod tests {
                 model: None,
                 device_name: None,
                 transport_features: None,
+                tcp_requires_tls: false,
             });
         }
 
-        let serial = extract_serial_from_transport_cmd("host:transport:test-device", &registry).unwrap();
-        assert_eq!(serial, "test-device");
-
-        let serial = extract_serial_from_transport_cmd("host:transport-id:42", &registry).unwrap();
-        assert_eq!(serial, "test-device");
-
-        let serial = extract_serial_from_transport_cmd("host:tport:serial:test-device", &registry).unwrap();
-        assert_eq!(serial, "test-device");
-
-        let serial = extract_serial_from_transport_cmd("host:tport:", &registry).unwrap();
-        assert_eq!(serial, "test-device");
+        for selector in ["host:transport:test-device", "host:transport-id:42", "host:tport:serial:test-device", "host:tport:"] {
+            let binding = binding::select(selector, &registry).unwrap().unwrap();
+            assert_eq!(binding.device.serial, "test-device");
+            assert_eq!(binding.device.transport_id, 42);
+        }
+        for selector in ["host:tport:usb", "host:transport-id:0", "host:tport:unknown"] {
+            assert!(binding::select(selector, &registry).unwrap().is_err());
+        }
     }
 }

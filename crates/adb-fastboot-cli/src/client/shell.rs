@@ -133,22 +133,29 @@ pub fn stream_shell_v2_exit(
 
 /// Stream shell output (Shell v2 packets) to stdout/stderr until exit or CLSE.
 ///
-/// Legacy contract: a non-zero remote exit code is reported as an error whose
-/// text is `remote shell exited with code N`. Callers that need the real remote
-/// code as their own exit status should use [`stream_shell_v2_exit`].
+/// Return normally only after the peer sends a successful ShellV2 exit status.
+/// Callers relaying the process code directly use [`stream_shell_v2_exit`].
 pub fn stream_shell_v2(
     transport: &mut dyn Transport,
     local_id: u32,
     remote_id: u32,
     capture: bool,
 ) -> Result<Option<Vec<u8>>, Box<dyn std::error::Error>> {
-    let (captured, exit_code) = stream_shell_v2_exit(transport, local_id, remote_id, capture)?;
-    if let Some(code) = exit_code {
-        if code != 0 {
-            return Err(format!("remote shell exited with code {code}").into());
-        }
+    require_shell_success(stream_shell_v2_exit(transport, local_id, remote_id, capture)?)
+}
+
+fn require_shell_success(
+    (captured, status): (Option<Vec<u8>>, Option<u8>),
+) -> Result<Option<Vec<u8>>, Box<dyn std::error::Error>> {
+    match status {
+        Some(0) => Ok(captured),
+        Some(code) => Err(format!("remote shell exited with code {code}").into()),
+        None => Err(std::io::Error::new(
+            std::io::ErrorKind::UnexpectedEof,
+            "remote shell disconnected before receiving an exit status",
+        )
+        .into()),
     }
-    Ok(captured)
 }
 
 /// Stream shell output via ADB server forwarding mode.
@@ -301,6 +308,20 @@ pub(crate) fn local_term() -> Option<String> {
     std::env::var_os("TERM").and_then(|value| value.into_string().ok())
 }
 
+/// AOSP logcat() quotes the host tag filter and each remote argument separately.
+pub(crate) fn logcat_command(args: &[String]) -> String {
+    let tags = std::env::var("ANDROID_LOG_TAGS").unwrap_or_default();
+    let mut command = format!(
+        "export ANDROID_LOG_TAGS={}; exec logcat",
+        adb_protocol::escape_arg(&tags),
+    );
+    for arg in args {
+        command.push(' ');
+        command.push_str(&adb_protocol::escape_arg(arg));
+    }
+    command
+}
+
 /// Open shell connection and stream output to stdout.
 pub fn run_shell(
     transport: &mut dyn Transport,
@@ -319,6 +340,10 @@ fn run_shell_with_term(
     capture: bool,
 ) -> Result<Option<Vec<u8>>, Box<dyn std::error::Error>> {
     let dest = shell_service_string(term, "raw", cmd);
+    if transport.is_server_forwarding() {
+        super::protocol::open_server_service(transport, &dest)?;
+        return require_shell_success(stream_shell_v2_server(transport, capture)?);
+    }
     let (local_id, remote_id) = open_service(transport, &dest, 1)?;
     stream_shell_v2(transport, local_id, remote_id, capture)
 }
@@ -440,10 +465,19 @@ mod tests {
     }
 
     impl RecordingTransport {
-        fn with_frames(frames: Vec<(AdbMessageHeader, Vec<u8>)>) -> Self {
+        fn completed_shell() -> Self {
+            let exit_zero = [3, 1, 0, 0, 0, 0];
             Self {
                 opened: Vec::new(),
-                frames: frames.into(),
+                frames: [
+                    (AdbMessageHeader::new(A_OKAY, 2, 1, &[]), Vec::new()),
+                    (
+                        AdbMessageHeader::new(A_WRTE, 2, 1, &exit_zero),
+                        exit_zero.to_vec(),
+                    ),
+                    (AdbMessageHeader::new(A_CLSE, 2, 1, &[]), Vec::new()),
+                ]
+                .into(),
             }
         }
     }
@@ -487,10 +521,7 @@ mod tests {
 
     #[test]
     fn run_shell_opens_the_service_with_the_local_term() {
-        let mut transport = RecordingTransport::with_frames(vec![
-            (AdbMessageHeader::new(A_OKAY, 2, 0, &[]), Vec::new()),
-            (AdbMessageHeader::new(A_CLSE, 2, 1, &[]), Vec::new()),
-        ]);
+        let mut transport = RecordingTransport::completed_shell();
         run_shell_with_term(&mut transport, Some("xterm-256color"), "echo hi", true).unwrap();
         assert_eq!(
             transport.opened,
@@ -500,10 +531,7 @@ mod tests {
 
     #[test]
     fn run_shell_without_term_opens_the_legacy_service() {
-        let mut transport = RecordingTransport::with_frames(vec![
-            (AdbMessageHeader::new(A_OKAY, 2, 0, &[]), Vec::new()),
-            (AdbMessageHeader::new(A_CLSE, 2, 1, &[]), Vec::new()),
-        ]);
+        let mut transport = RecordingTransport::completed_shell();
         run_shell_with_term(&mut transport, None, "echo hi", true).unwrap();
         assert_eq!(
             transport.opened,

@@ -1,6 +1,6 @@
 # adb-fastboot-rs
 
-> **项目状态：未完工（WIP）。** 目前只覆盖部分 ADB / Fastboot 工作流，不能作为 AOSP Platform-Tools 的完整替代。ADB 安装的目标选择与递归 Sync v2、Fastboot 的 `flashall` 与完整 `update` / `-w` 编排仍有缺口。现有回环和隔离 usbfs 验收不能代替真机、fastbootd 和跨平台验收。
+> **项目状态：未完工（WIP）。** 目前只覆盖部分 ADB / Fastboot 工作流，不能作为 AOSP Platform-Tools 的完整替代。ADB 的递归 Sync v2 与完整设备/跨平台验收、Fastboot 的 `flashall` 与完整 `update` / `-w` 编排仍有缺口。现有回环和隔离 usbfs 验收不能代替真机、fastbootd 和跨平台验收。
 
 100% 纯 Rust 实现的 Android Debug Bridge (ADB) 与 Fastboot 协议库及命令行工具套件。
 
@@ -73,6 +73,22 @@ cargo build --release
 默认传输仍使用 V1。`-Z` / `-z none` 在支持 `sendrecv_v2` 的显式 TCP 直连上使用不压缩 V2，
 经 server 时仍用 V1。目录推送保留 V1 路径，不接受 `-z zstd` / `-z any`。不支持 Brotli、LZ4，
 也不发布全局 `sendrecv_v2` 能力。Zstd 在每个文件内使用一条流；失败的 V2 下载不替换本地文件。
+
+`install`、`install-multiple`、`install-multi-package`、`uninstall`、`logcat`、`bugreport`
+和 `sync` 支持通过本地 ADB server 选设备。`-d` 请求 Server 选择 USB transport；
+启用 `usb` 的 Rust Server 使用独占 usbfs URB owner 转发服务。每台设备同一时间只接受一个
+服务；释放接口后，下一服务按原 transport ID 核对设备再握手，不支持 AOSP 式多路复用。
+指定 `-s SERIAL` 时以串号为准；显式指定 server 后，`HOST:PORT` 也按 server 里的串号解析，
+不会绕过它去直连。未指定 server 时保留 `-s HOST:PORT` 直连。能力查询和后续服务绑定同一
+transport ID，拒绝选路、缺能力或中途失败时不换设备。
+`logcat` / `bugreport` 当前要求 `shell_v2`；`bugreport` 仍是原有输出捕获，不是完整 `bugreportz`
+流程。`sync` 同步目录内的普通文件，沿用 V1，不宣称递归 Sync v2 或符号链接支持。
+Rust Server 的 TCP/TLS relay 独占设备连接的帧读写；当前每个服务重新连接设备，并在打开前
+复核注册的 transport ID 和能力，不是跨服务持久复用同一个设备连接。`adb_server_duplex`
+用真实 Rust CLI 和 Server 对接回环模拟 adbd，验证文件字节、安装会话、日志流和关闭语义。
+`scripts/adb-usbfs-fixture/run_usb_server.py` 在 PRoot 隔离节点和用户态 URB 夹具中启动
+真实 CLI 与 Server，覆盖 USB 选路、安装事务、SYNC 关闭、重复 claim 拒绝与旧 ID 失效。
+这不是内核虚拟 USB、真实 USB、系统包管理器或实体设备验收。
 
 ### 2. `fastboot-rs` (Fastboot 命令行工具)
 
