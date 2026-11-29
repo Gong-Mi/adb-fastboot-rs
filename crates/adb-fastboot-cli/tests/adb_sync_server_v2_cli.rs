@@ -384,3 +384,81 @@ fn truncated_transport_id_cannot_authorize_an_unbound_feature_lookup() {
     assert!(String::from_utf8_lossy(&out.stderr).contains("transport id"));
     assert_eq!(file, b"old local bytes");
 }
+
+#[test]
+fn directory_push_uses_bound_server_transport_and_sync_v2_zstd_for_nested_files() {
+    use adb_protocol::{SYNC_DATA, SYNC_DONE, SYNC_FLAG_ZSTD, SYNC_OKAY, SYNC_SEND_V2};
+
+    let dir = Home::new();
+    let src_dir = dir.0.join("tree");
+    let sub_dir = src_dir.join("sub");
+    fs::create_dir_all(&sub_dir).unwrap();
+    let payload_a = b"alpha directory sync v2 zstd payload ".repeat(16);
+    let payload_b = b"beta nested directory sync v2 zstd payload ".repeat(12);
+    fs::write(src_dir.join("a.bin"), &payload_a).unwrap();
+    fs::write(sub_dir.join("b.bin"), &payload_b).unwrap();
+
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let exp_a = payload_a.clone();
+    let exp_b = payload_b.clone();
+
+    let read_rec = |s: &mut TcpStream| -> (u32, Vec<u8>) {
+        let mut hdr = [0u8; 8];
+        s.read_exact(&mut hdr).unwrap();
+        let id = u32::from_le_bytes(hdr[0..4].try_into().unwrap());
+        let len = u32::from_le_bytes(hdr[4..8].try_into().unwrap()) as usize;
+        let mut buf = vec![0u8; len];
+        if id != SYNC_DONE && len > 0 {
+            s.read_exact(&mut buf).unwrap();
+        }
+        (id, buf)
+    };
+
+    let server = thread::spawn(move || {
+        let mut peer = select(&listener, ZSTD);
+        assert_eq!(request(&mut peer), "sync:");
+        peer.write_all(b"OKAY").unwrap();
+
+        let mut received = std::collections::BTreeMap::new();
+        for _ in 0..2 {
+            let (id, payload) = read_rec(&mut peer);
+            assert_eq!(id, SYNC_SEND_V2);
+            let path = String::from_utf8(payload).unwrap();
+            let mut setup = [0u8; 12];
+            peer.read_exact(&mut setup).unwrap();
+            let flag = u32::from_le_bytes(setup[8..12].try_into().unwrap());
+            assert_eq!(flag, SYNC_FLAG_ZSTD);
+            let mut compressed = Vec::new();
+            loop {
+                let (id, data) = read_rec(&mut peer);
+                match id {
+                    SYNC_DATA => compressed.extend_from_slice(&data),
+                    SYNC_DONE => break,
+                    other => panic!("unexpected sync record {other:#x}"),
+                }
+            }
+            let raw = zstd::stream::decode_all(&compressed[..]).unwrap();
+            received.insert(path, raw);
+            let mut ok = [0u8; 8];
+            ok[0..4].copy_from_slice(&SYNC_OKAY.to_le_bytes());
+            peer.write_all(&ok).unwrap();
+        }
+        assert_eq!(received.get("/remote/tree/a.bin"), Some(&exp_a));
+        assert_eq!(received.get("/remote/tree/sub/b.bin"), Some(&exp_b));
+        no_more(&mut peer);
+    });
+
+    let out = Command::new(env!("CARGO_BIN_EXE_adb-rs"))
+        .args(["-P", &port.to_string(), "-s", "fixture-serial", "push", "-z", "zstd"])
+        .arg(&src_dir)
+        .arg("/remote/tree")
+        .env("HOME", &dir.0)
+        .env("ANDROID_ADB_SERVER_PORT", "1")
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    server.join().unwrap();
+    assert!(out.status.success(), "stderr={}", String::from_utf8_lossy(&out.stderr));
+}

@@ -1,6 +1,6 @@
 # adb-fastboot-rs
 
-> **项目状态：未完工（WIP）。** 目前只覆盖部分 ADB / Fastboot 工作流，不能作为 AOSP Platform-Tools 的完整替代。ADB 的递归 Sync v2 与完整设备/跨平台验收、Fastboot 的 `flashall` 与完整 `update` / `-w` 编排仍有缺口。现有回环和隔离 usbfs 验收不能代替真机、fastbootd 和跨平台验收。
+> **项目状态：未完工（WIP）。** 目前只覆盖部分 ADB / Fastboot 工作流，不能作为 AOSP Platform-Tools 的完整替代。ADB 的完整设备/跨平台验收、Fastboot 的 `flashall` 与完整 `update` / `-w` 编排仍有缺口。现有回环和隔离 usbfs 验收不能代替真机、fastbootd 和跨平台验收。
 
 100% 纯 Rust 实现的 Android Debug Bridge (ADB) 与 Fastboot 协议库及命令行工具套件。
 
@@ -70,9 +70,7 @@ cargo build --release
 经支持 transport ID 能力查询的 ADB server 时，协商绑定选中的 transport ID，在原连接上打开 `sync:`；
 选择失败或能力查询失败不会换设备。`-s HOST:PORT` 直连时，从同一连接的 CNXN 读取能力。
 
-默认传输仍使用 V1。`-Z` / `-z none` 在支持 `sendrecv_v2` 的显式 TCP 直连上使用不压缩 V2，
-经 server 时仍用 V1。目录推送保留 V1 路径，不接受 `-z zstd` / `-z any`。不支持 Brotli、LZ4，
-也不发布全局 `sendrecv_v2` 能力。Zstd 在每个文件内使用一条流；失败的 V2 下载不替换本地文件。
+默认传输仍使用 V1。`-Z` / `-z none` 在支持 `sendrecv_v2` 的显式 TCP 直连或经 server 上使用不压缩 V2。目录递归 `push` 同样支持 `-z zstd` / `-z any` / `-Z`（按文件逐个协商并走 V2/Zstd）。不支持 Brotli、LZ4，也不发布全局 `sendrecv_v2` 能力。Zstd 在每个文件内使用一条流；失败的 V2 下载不替换本地文件。
 
 `install`、`install-multiple`、`install-multi-package`、`uninstall`、`logcat`、`bugreport`
 和 `sync` 支持通过本地 ADB server 选设备。`-d` 请求 Server 选择 USB transport；

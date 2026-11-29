@@ -232,11 +232,10 @@ fn require_regular_compressed_source(local: &str, compression: SyncCompression)
 pub fn push_usb_server(
     server_addr: &str, local: &str, remote: &str, sync: bool, compression: SyncCompression,
 ) -> Result<(), Box<dyn std::error::Error>> {
-    require_regular_compressed_source(local, compression)?;
     let (mut server, codec) = server_v2::open(connect_usb_server(server_addr)?, server_v2::Target::Usb, compression)?;
     if Path::new(local).is_dir() {
         let files = build_local_file_list(local, remote)?;
-        push_files_server(&mut server, &files, sync)
+        push_files_server_v2(&mut server, &files, sync, codec)
     } else {
         push_selected_server(server, local, remote, sync, codec)
     }
@@ -272,9 +271,8 @@ pub fn push_at(
     serial: Option<&str>, local: &str, remote: &str, sync: bool,
     server_addr: &str, require_server: bool, compression: SyncCompression,
 ) -> Result<(), Box<dyn std::error::Error>> {
-    require_regular_compressed_source(local, compression)?;
     if Path::new(local).is_dir() {
-        return push_dir_at(serial, local, remote, sync, server_addr, require_server);
+        return push_dir_at(serial, local, remote, sync, server_addr, require_server, compression);
     }
     // Priority 1: selected ADB server
     if let Ok(server) = AdbServerTransport::connect_timeout(server_addr, Duration::from_millis(300)) {
@@ -401,12 +399,12 @@ pub fn push_dir(
     serial: Option<&str>, local_dir: &str, remote_dir: &str, sync: bool,
 ) -> Result<(), Box<dyn std::error::Error>> {
     let server_addr = format!("127.0.0.1:{}", adb_server_port());
-    push_dir_at(serial, local_dir, remote_dir, sync, &server_addr, false)
+    push_dir_at(serial, local_dir, remote_dir, sync, &server_addr, false, SyncCompression::Default)
 }
 
 fn push_dir_at(
     serial: Option<&str>, local_dir: &str, remote_dir: &str, sync: bool,
-    server_addr: &str, require_server: bool,
+    server_addr: &str, require_server: bool, compression: SyncCompression,
 ) -> Result<(), Box<dyn std::error::Error>> {
     // Collect all files to push
     let files = build_local_file_list(local_dir, remote_dir)?;
@@ -423,22 +421,29 @@ fn push_dir_at(
     );
 
     // Try the explicitly selected server first.
-    if let Ok(mut server) = AdbServerTransport::connect_timeout(server_addr, Duration::from_millis(300)) {
-        server.switch_transport(serial)?;
-        server.send_host_request("sync:")?;
-        server.read_status()?;
-        return push_files_server(&mut server, &files, sync);
+    if let Ok(server) = AdbServerTransport::connect_timeout(server_addr, Duration::from_millis(300)) {
+        let (mut server, codec) = server_v2::open(server, server_v2::Target::Device(serial), compression)?;
+        return push_files_server_v2(&mut server, &files, sync, codec);
     }
     if require_server {
         return Err(format!("ADB server {server_addr} unavailable; refusing direct device fallback").into());
     }
 
     // Fallback: direct USB/TCP
+    if compression.selects_codec() && !explicit_tcp(serial) {
+        return Err("compressed SYNC requires a selected server or an explicit TCP endpoint".into());
+    }
     let transport = open_adb_transport(serial, false, Duration::from_secs(3))?;
-    let (_info, mut transport) =
+    let (info, mut transport) =
         connect_and_handshake_with_tls_upgrade(transport, b"host::", default_auth())?;
+    let codec = if explicit_tcp(serial) {
+        let features = adb_protocol::parse_banner_features(&info.banner);
+        sync_v2_codec(compression, features.iter().map(String::as_str))?
+    } else {
+        None
+    };
     let (local_id, remote_id) = protocol::open_service(&mut transport, "sync:", 1)?;
-    push_files_direct(&mut transport, local_id, remote_id, &files, sync)
+    push_files_direct_v2(&mut transport, local_id, remote_id, &files, sync, codec)
 }
 
 /// Transfer the selected local tree on the bound device's SYNC v1 service.
@@ -1084,8 +1089,38 @@ fn push_files_direct(
     files: &[FilePair],
     sync: bool,
 ) -> Result<(), Box<dyn std::error::Error>> {
+    push_files_direct_v2(transport, local_id, remote_id, files, sync, None)
+}
+
+fn push_files_direct_v2(
+    transport: &mut dyn Transport,
+    local_id: u32,
+    remote_id: u32,
+    files: &[FilePair],
+    sync: bool,
+    codec: Option<direct_v2::Codec>,
+) -> Result<(), Box<dyn std::error::Error>> {
     for file in files {
-        push_file_direct_with_ids(transport, local_id, remote_id, &file.local, &file.remote, sync)?;
+        if let Some(codec) = codec {
+            let path = Path::new(&file.local);
+            let mtime = local_mtime_secs(path)?;
+            if sync {
+                if let Ok(st) = stat_direct_inner(transport, local_id, remote_id, &file.remote) {
+                    if sync_equal(&st, mtime) {
+                        println!("[adb-rs] Skipped '{}' (remote mtime matches)", file.remote);
+                        continue;
+                    }
+                }
+            }
+            let mode = local_send_mode(path)?;
+            if !mode_is_reg(mode) {
+                return Err("Sync v2 push requires regular files".into());
+            }
+            let mut reader = DirectSyncReader::new(transport, local_id, remote_id);
+            direct_v2::push(&mut reader, path, &file.remote, mode, mtime, codec)?;
+        } else {
+            push_file_direct_with_ids(transport, local_id, remote_id, &file.local, &file.remote, sync)?;
+        }
     }
 
     // Close sync connection
@@ -1329,7 +1364,8 @@ fn push_selected_server(
     if !mode_is_reg(mode) {
         return Err("Sync v2 push requires a regular file".into());
     }
-    let mut channel = server_v2::Channel(server.into_inner());
+    let stream = server.inner_tcp_mut().ok_or("missing SYNC server socket")?;
+    let mut channel = server_v2::Channel(stream);
     direct_v2::push(&mut channel, path, &remote, mode, mtime, codec)?;
     println!("[adb-rs] Push complete: '{}' -> '{}'", local, remote);
     Ok(())
@@ -1429,7 +1465,8 @@ fn pull_selected_server(
 ) -> Result<(), Box<dyn std::error::Error>> {
     let Some(codec) = codec else { return pull_file_server(&mut server, remote, local, preserve); };
     let attrs = if preserve { Some(stat_server(&mut server, remote)?) } else { None };
-    let mut channel = server_v2::Channel(server.into_inner());
+    let stream = server.inner_tcp_mut().ok_or("missing SYNC server socket")?;
+    let mut channel = server_v2::Channel(stream);
     let size = direct_v2::pull(&mut channel, remote, Path::new(local), attrs, codec)?;
     println!("[adb-rs] Pull complete: '{}' -> '{}' ({} bytes)", remote, local, size);
     Ok(())
@@ -1494,6 +1531,37 @@ fn push_files_server(
 ) -> Result<(), Box<dyn std::error::Error>> {
     for file in files {
         push_file_server_inner(transport, &file.local, &file.remote, sync)?;
+    }
+    Ok(())
+}
+
+fn push_files_server_v2(
+    server: &mut AdbServerTransport,
+    files: &[FilePair],
+    sync: bool,
+    codec: Option<direct_v2::Codec>,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let Some(codec) = codec else {
+        return push_files_server(server, files, sync);
+    };
+    for file in files {
+        let path = Path::new(&file.local);
+        let mtime = local_mtime_secs(path)?;
+        if sync {
+            if let Ok(st) = stat_server(server, &file.remote) {
+                if sync_equal(&st, mtime) {
+                    println!("[adb-rs] Skipped '{}' (remote mtime matches)", file.remote);
+                    continue;
+                }
+            }
+        }
+        let mode = local_send_mode(path)?;
+        if !mode_is_reg(mode) {
+            return Err("Sync v2 push requires regular files".into());
+        }
+        let stream = server.inner_tcp_mut().ok_or("missing SYNC server socket")?;
+        let mut channel = server_v2::Channel(stream);
+        direct_v2::push(&mut channel, path, &file.remote, mode, mtime, codec)?;
     }
     Ok(())
 }

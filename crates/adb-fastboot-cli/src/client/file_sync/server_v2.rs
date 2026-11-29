@@ -74,15 +74,15 @@ pub(super) fn open(
     Ok((server, codec))
 }
 
-pub(super) struct Channel(pub(super) TcpStream);
+pub(super) struct Channel<'a>(pub(super) &'a mut TcpStream);
 
-impl Read for Channel {
+impl Read for Channel<'_> {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
         self.0.read(buf)
     }
 }
 
-impl SyncChannel for Channel {
+impl SyncChannel for Channel<'_> {
     fn send_record(&mut self, record: &[u8]) -> io::Result<()> {
         self.0.write_all(record)
     }
