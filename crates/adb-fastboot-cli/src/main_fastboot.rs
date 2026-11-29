@@ -227,6 +227,10 @@ struct Cli {
     #[arg(long, global = true)]
     unbuffered: bool,
 
+    /// Erase userdata (and metadata/cache when present) (AOSP -w).
+    #[arg(short = 'w', long = "wipe", global = true)]
+    wipe: bool,
+
     #[command(subcommand)]
     command: Option<Commands>,
 }
@@ -450,6 +454,12 @@ enum Commands {
     Update {
         /// Path to the update.zip file
         zip_file: String,
+    },
+    /// Flash all partitions from $ANDROID_PRODUCT_OUT or a given directory
+    #[command(name = "flashall")]
+    Flashall {
+        /// Directory containing android-info.txt and partition images
+        dir: Option<PathBuf>,
     },
 }
 
@@ -1972,45 +1982,78 @@ struct UpdateImage {
     prepared_data: Option<Vec<u8>>,
 }
 
+enum UpdateSource<'a> {
+    Zip(&'a mut ZipArchive<File>),
+    Dir(&'a Path),
+}
+
+impl UpdateSource<'_> {
+    fn read_entry(&mut self, name: &str) -> Result<Option<Vec<u8>>, Box<dyn std::error::Error>> {
+        match self {
+            Self::Zip(archive) => match archive.by_name(name) {
+                Ok(mut entry) => {
+                    let size = entry.size();
+                    if size == 0 || size > u32::MAX as u64 || entry.is_dir() {
+                        return Err(format!("invalid update image '{name}' size: {size}").into());
+                    }
+                    let mut data = Vec::new();
+                    entry.read_to_end(&mut data)?;
+                    if data.len() as u64 != size {
+                        return Err(format!("truncated update image '{name}'").into());
+                    }
+                    Ok(Some(data))
+                }
+                Err(zip::result::ZipError::FileNotFound) => Ok(None),
+                Err(e) => Err(e.into()),
+            },
+            Self::Dir(dir) => {
+                let path = dir.join(name);
+                let Ok(meta) = std::fs::metadata(&path) else {
+                    return Ok(None);
+                };
+                if !meta.is_file() {
+                    return Ok(None);
+                }
+                let size = meta.len();
+                if size == 0 || size > u32::MAX as u64 {
+                    return Err(format!("invalid update image '{name}' size: {size}").into());
+                }
+                let data = std::fs::read(&path)?;
+                Ok(Some(data))
+            }
+        }
+    }
+}
+
 /// Freeze required-image presence/readability and every partition/slot decision
 /// before the first download. Only one entry is decompressed at a time.
 fn prepare_update_images<T: FastbootTransport>(
     transport: &mut T,
-    archive: &mut ZipArchive<File>,
+    source: &mut UpdateSource<'_>,
     required: &std::collections::HashSet<String>,
     slot: &fastboot_protocol::SlotSelection,
     max_download_size: Option<usize>,
     gopts: &GlobalOptions,
 ) -> Result<Vec<UpdateImage>, Box<dyn std::error::Error>> {
-    let mut names = std::collections::HashSet::new();
-    for name in archive.file_names() {
-        if !names.insert(name.to_string()) {
-            return Err(format!("duplicate update ZIP entry: {name}").into());
+    if let UpdateSource::Zip(archive) = source {
+        let mut names = std::collections::HashSet::new();
+        for name in archive.file_names() {
+            if !names.insert(name.to_string()) {
+                return Err(format!("duplicate update ZIP entry: {name}").into());
+            }
         }
     }
     let mut images = Vec::new();
     for &(partition, image_name, optional) in AOSP_IMAGES {
-        if !names.contains(image_name) {
+        let Some(mut data) = source.read_entry(image_name)? else {
             if !optional || required.contains(partition) {
                 return Err(
-                    format!("required image '{image_name}' missing from update ZIP").into(),
+                    format!("required image '{image_name}' missing from update source").into(),
                 );
             }
             continue;
-        }
-        let mut entry = archive.by_name(image_name)?;
-        let size = entry.size();
-        if size == 0 || size > u32::MAX as u64 || entry.is_dir() {
-            return Err(format!("invalid update image '{image_name}' size: {size}").into());
-        }
-        // Read to EOF now: CRC, sparse parsing, or split-planning errors in a
-        // later image must not be discovered after an earlier partition write.
-        // The temporary buffer is released for each entry, not retained for the ZIP.
-        let mut data = Vec::new();
-        entry.read_to_end(&mut data)?;
-        if data.len() as u64 != size {
-            return Err(format!("truncated update image '{image_name}'").into());
-        }
+        };
+        let size = data.len() as u64;
         let freeze_data = is_vbmeta_partition(partition) && gopts.needs_vbmeta_patch();
         if freeze_data {
             if let Some(patched) = patch_vbmeta_flags(&data, gopts)
@@ -2080,7 +2123,6 @@ fn do_update<T: FastbootTransport>(
     gopts: &GlobalOptions,
     slot: &fastboot_protocol::SlotSelection,
 ) -> Result<(), Box<dyn std::error::Error>> {
-    // --- Step 1: 打开 update.zip ---
     let zip_file = match File::open(zip_path) {
         Ok(f) => f,
         Err(e) => {
@@ -2088,12 +2130,8 @@ fn do_update<T: FastbootTransport>(
             std::process::exit(1);
         }
     };
-
     let mut archive = open_update_zip(zip_file)?;
-
     println!("[fastboot-rs] 已打开 update.zip ({} 个条目)", archive.len());
-
-    // --- Step 2: 读取并检查 android-info.txt ---
     let android_info = match archive.by_name("android-info.txt") {
         Ok(mut entry) => {
             let mut contents = String::new();
@@ -2106,7 +2144,64 @@ fn do_update<T: FastbootTransport>(
             std::process::exit(1);
         }
     };
+    do_update_source(transport, &mut UpdateSource::Zip(&mut archive), &android_info, gopts, slot)
+}
 
+fn erase_partition_raw<T: FastbootTransport>(
+    transport: &mut T,
+    partition: &str,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let cmd = format!("erase:{partition}");
+    // AOSP `Erase()`: `Erasing '<partition>'` around `erase:<partition>`.
+    let erasing = status_prolog(&format_erasing_action(partition));
+    if let Err(e) = transport.send_cmd(&cmd) {
+        status_epilog_failed(&format!("write to device failed: {e}"));
+    }
+    let resp = match transport.recv_response() {
+        Ok(resp) => resp,
+        Err(e) => status_epilog_failed(&format!("status read failed: {e}")),
+    };
+    match resp {
+        fastboot_protocol::FastbootResponse::Okay(_) => status_epilog_okay(erasing),
+        fastboot_protocol::FastbootResponse::Fail(reason) => {
+            status_epilog_failed(&remote_error(&reason))
+        }
+        other => status_epilog_failed(&format!("{other:?}")),
+    }
+    Ok(())
+}
+
+fn wipe_userdata<T: FastbootTransport>(
+    transport: &mut T,
+) -> Result<(), Box<dyn std::error::Error>> {
+    erase_partition_raw(transport, "userdata")?;
+    for optional in ["metadata", "cache"] {
+        if try_getvar_value(transport, &format!("partition-type:{optional}"))?.is_some() {
+            erase_partition_raw(transport, optional)?;
+        }
+    }
+    Ok(())
+}
+
+fn do_flashall<T: FastbootTransport>(
+    transport: &mut T,
+    dir: &Path,
+    gopts: &GlobalOptions,
+    slot: &fastboot_protocol::SlotSelection,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let info_path = dir.join("android-info.txt");
+    let android_info = std::fs::read_to_string(&info_path)
+        .map_err(|e| format!("无法读取 '{}': {e}", info_path.display()))?;
+    do_update_source(transport, &mut UpdateSource::Dir(dir), &android_info, gopts, slot)
+}
+
+fn do_update_source<T: FastbootTransport>(
+    transport: &mut T,
+    source: &mut UpdateSource<'_>,
+    android_info: &str,
+    gopts: &GlobalOptions,
+    slot: &fastboot_protocol::SlotSelection,
+) -> Result<(), Box<dyn std::error::Error>> {
     // 显示设备信息 (AOSP DumpInfo 风格)
     println!("[fastboot-rs] --------------------------------------------");
     for &var in &["version-bootloader", "version-baseband", "serialno"] {
@@ -2117,7 +2212,7 @@ fn do_update<T: FastbootTransport>(
     println!("[fastboot-rs] --------------------------------------------");
 
     // 检查兼容性
-    let required = check_android_info(transport, &android_info)?;
+    let required = check_android_info(transport, android_info)?;
     println!("[fastboot-rs] 设备兼容性检查通过");
 
     // 获取 max-download-size
@@ -2128,7 +2223,7 @@ fn do_update<T: FastbootTransport>(
         );
     }
 
-    let images = prepare_update_images(transport, &mut archive, &required, slot, max_download_size, gopts)?;
+    let images = prepare_update_images(transport, source, &required, slot, max_download_size, gopts)?;
     // Every selected image and partition/slot query passed before any download.
     println!("[fastboot-rs] 开始刷写分区镜像...\n");
     for image in images {
@@ -2141,10 +2236,9 @@ fn do_update<T: FastbootTransport>(
         let image_data = if let Some(data) = image.prepared_data {
             data
         } else {
-            let mut entry = archive.by_name(img_name)?;
-            let mut data = Vec::new();
-            entry.read_to_end(&mut data)?;
-            data
+            source
+                .read_entry(img_name)?
+                .ok_or_else(|| format!("update image disappeared after preflight: {img_name}"))?
         };
 
         let file_size = image_data.len();
@@ -2903,14 +2997,25 @@ fn validate_supported_options(cli: &Cli) -> Result<(), Box<dyn std::error::Error
                 | Some(Commands::FormatVendor { .. })
                 | Some(Commands::Fetch { .. })
                 | Some(Commands::Update { .. })
+                | Some(Commands::Flashall { .. })
         )
     {
         return Err("--slot is not supported for this command; refusing before any I/O".into());
     }
+    if cli.wipe
+        && !matches!(
+            cli.command,
+            None | Some(Commands::Update { .. }) | Some(Commands::Flashall { .. })
+        )
+    {
+        return Err("-w/--wipe is only supported standalone or with update/flashall; refusing before any I/O".into());
+    }
     if (cli.disable_verity || cli.disable_verification)
         && !matches!(
             cli.command,
-            Some(Commands::Flash { .. }) | Some(Commands::Update { .. })
+            Some(Commands::Flash { .. })
+                | Some(Commands::Update { .. })
+                | Some(Commands::Flashall { .. })
         )
     {
         return Err("--disable-verity/--disable-verification are not supported for this command; refusing before any I/O".into());
@@ -2990,10 +3095,18 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
 
     let Some(command) = cli.command else {
-        // AOSP accepts `fastboot --set-active=b` with no subcommand.
+        // AOSP accepts `fastboot --set-active=b` or `fastboot -w` with no subcommand.
         if let Some(value) = cli.set_active.as_deref() {
             let mut transport = open_transport(use_usb, cli_serial.as_deref(), &addr, Duration::from_secs(3))?;
             apply_set_active(&mut transport, value)?;
+            if cli.wipe {
+                wipe_userdata(&mut transport)?;
+            }
+            return Ok(());
+        }
+        if cli.wipe {
+            let mut transport = open_transport(use_usb, cli_serial.as_deref(), &addr, Duration::from_secs(3))?;
+            wipe_userdata(&mut transport)?;
             return Ok(());
         }
         return Err("no command".into());
@@ -3229,23 +3342,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     );
                 }
             }
-            let cmd = format!("erase:{}", wire_partition);
-            // AOSP `Erase()`: `Erasing '<partition>'` around `erase:<partition>`.
-            let erasing = status_prolog(&format_erasing_action(&wire_partition));
-            if let Err(e) = transport.send_cmd(&cmd) {
-                status_epilog_failed(&format!("write to device failed: {e}"));
-            }
-            let resp = match transport.recv_response() {
-                Ok(resp) => resp,
-                Err(e) => status_epilog_failed(&format!("status read failed: {e}")),
-            };
-            match resp {
-                fastboot_protocol::FastbootResponse::Okay(_) => status_epilog_okay(erasing),
-                fastboot_protocol::FastbootResponse::Fail(reason) => {
-                    status_epilog_failed(&remote_error(&reason))
-                }
-                other => status_epilog_failed(&format!("{other:?}")),
-            }
+            erase_partition_raw(&mut transport, &wire_partition)?;
             print_finished(started);
         }
         Commands::Reboot { target } => run_reboot(use_usb, cli_serial.as_deref(), &addr, target.as_deref())?,
@@ -3817,6 +3914,23 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             };
             println!("[fastboot-rs] 已连接至 fastboot 目标 {addr}");
             do_update(&mut transport, &zip_file, &gopts, &slot_selection)?;
+            if cli.wipe {
+                wipe_userdata(&mut transport)?;
+            }
+        }
+        Commands::Flashall { dir } => {
+            let dir = match dir {
+                Some(d) => d,
+                None => std::env::var_os("ANDROID_PRODUCT_OUT")
+                    .map(PathBuf::from)
+                    .ok_or("ANDROID_PRODUCT_OUT is not set and no directory was provided")?,
+            };
+            let mut transport = open_transport(use_usb, cli_serial.as_deref(), &addr, Duration::from_secs(3))?;
+            println!("[fastboot-rs] 已连接至 fastboot 目标 {addr}");
+            do_flashall(&mut transport, &dir, &gopts, &slot_selection)?;
+            if cli.wipe {
+                wipe_userdata(&mut transport)?;
+            }
         }
         Commands::Gsi { action } => {
             let mut transport = match open_transport(use_usb, cli_serial.as_deref(), &addr, Duration::from_secs(3)) {

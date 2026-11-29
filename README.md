@@ -1,6 +1,6 @@
 # adb-fastboot-rs
 
-> **项目状态：未完工（WIP）。** 目前只覆盖部分 ADB / Fastboot 工作流，不能作为 AOSP Platform-Tools 的完整替代。ADB 的完整设备/跨平台验收、Fastboot 的 `flashall` 与完整 `update` / `-w` 编排仍有缺口。现有回环和隔离 usbfs 验收不能代替真机、fastbootd 和跨平台验收。
+> **项目状态：未完工（WIP）。** 目前只覆盖部分 ADB / Fastboot 工作流，不能作为 AOSP Platform-Tools 的完整替代。ADB 的完整设备/跨平台验收、Fastboot 的完整多槽/`super`/动态分区编排（已支持 `update`、`flashall` 与 `-w` 擦除）仍有缺口。现有回环和隔离 usbfs 验收不能代替真机、fastbootd 和跨平台验收。
 
 100% 纯 Rust 实现的 Android Debug Bridge (ADB) 与 Fastboot 协议库及命令行工具套件。
 
@@ -102,6 +102,13 @@ Rust Server 的 TCP/TLS relay 独占设备连接的帧读写；当前每个服�
 
 # 刷写镜像到指定分区 (支持 Sparse 图像自动解析)
 ./fastboot-rs flash boot ./boot.img
+
+# 刷写刷机包或 $ANDROID_PRODUCT_OUT 目录 (支持 -w / --wipe 擦除 userdata 及可选 metadata/cache)
+./fastboot-rs -w update ./update.zip
+./fastboot-rs -w flashall ./out/target/product/device
+
+# 单独擦除用户数据 (userdata 及存在时的 metadata / cache)
+./fastboot-rs -w
 
 # 擦除指定分区
 ./fastboot-rs erase userdata

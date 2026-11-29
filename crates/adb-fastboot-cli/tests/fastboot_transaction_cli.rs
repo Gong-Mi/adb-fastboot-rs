@@ -1026,3 +1026,90 @@ fn signature_post_data_already_fails_closed() {
     assert!(writes(&transcript).is_empty());
     assert_failed(&output);
 }
+
+#[test]
+fn flashall_directory_flashes_boot_and_system() {
+    let files = Files::new("flashall-ok");
+    let out_dir = files.0.join("product_out");
+    std::fs::create_dir_all(&out_dir).unwrap();
+    std::fs::write(out_dir.join("android-info.txt"), b"require product=test\n").unwrap();
+    std::fs::write(out_dir.join("boot.img"), b"BOOT").unwrap();
+    std::fs::write(out_dir.join("system.img"), b"SYSTEM").unwrap();
+    let dir_arg = out_dir.to_str().unwrap().to_string();
+
+    let (output, transcript) = run(&["flashall", &dir_arg], Script::default());
+    assert!(output.status.success(), "{output:?}");
+    assert_eq!(writes(&transcript), ["flash:boot_a", "flash:system"]);
+    assert_eq!(transcript.payloads, [b"BOOT".to_vec(), b"SYSTEM".to_vec()]);
+}
+
+#[test]
+fn flashall_missing_system_stops_before_any_download() {
+    let files = Files::new("flashall-missing");
+    let out_dir = files.0.join("product_out");
+    std::fs::create_dir_all(&out_dir).unwrap();
+    std::fs::write(out_dir.join("android-info.txt"), b"require product=test\n").unwrap();
+    std::fs::write(out_dir.join("boot.img"), b"BOOT").unwrap();
+    let dir_arg = out_dir.to_str().unwrap().to_string();
+
+    let (output, transcript) = run(&["flashall", &dir_arg], Script::default());
+    assert_failed(&output);
+    assert_eq!(downloads(&transcript), 0, "must not download boot if system.img is missing: {transcript:?}");
+    assert!(writes(&transcript).is_empty());
+}
+
+#[test]
+fn wipe_flag_standalone_erases_userdata_and_present_metadata_or_cache() {
+    let (output, transcript) = run(
+        &["-w"],
+        Script {
+            queries: vec![
+                ("partition-type:metadata".into(), b"OKAYf2fs".to_vec()),
+                ("partition-type:cache".into(), b"FAILunknown variable".to_vec()),
+            ],
+            ..Script::default()
+        },
+    );
+    assert!(output.status.success(), "{output:?}");
+    assert_eq!(writes(&transcript), ["erase:userdata", "erase:metadata"]);
+}
+
+#[test]
+fn wipe_flag_with_flashall_erases_after_flashing() {
+    let files = Files::new("flashall-wipe");
+    let out_dir = files.0.join("product_out");
+    std::fs::create_dir_all(&out_dir).unwrap();
+    std::fs::write(out_dir.join("android-info.txt"), b"require product=test\n").unwrap();
+    std::fs::write(out_dir.join("boot.img"), b"BOOT").unwrap();
+    std::fs::write(out_dir.join("system.img"), b"SYSTEM").unwrap();
+    let dir_arg = out_dir.to_str().unwrap().to_string();
+
+    let (output, transcript) = run(
+        &["-w", "flashall", &dir_arg],
+        Script {
+            queries: vec![
+                ("partition-type:metadata".into(), b"OKAYf2fs".to_vec()),
+                ("partition-type:cache".into(), b"OKAYext4".to_vec()),
+            ],
+            ..Script::default()
+        },
+    );
+    assert!(output.status.success(), "{output:?}");
+    assert_eq!(
+        writes(&transcript),
+        [
+            "flash:boot_a",
+            "flash:system",
+            "erase:userdata",
+            "erase:metadata",
+            "erase:cache",
+        ]
+    );
+}
+
+#[test]
+fn wipe_flag_rejected_on_unsupported_command_before_io() {
+    let (output, transcript) = run(&["-w", "getvar", "version"], Script::default());
+    assert_failed(&output);
+    assert!(transcript.commands.is_empty(), "unsupported -w command must fail before I/O: {transcript:?}");
+}
